@@ -116,10 +116,10 @@ def redact_obj(obj: Any) -> Any:
 
 
 def _neutralize_csv_cell(val: Any) -> Any:
-    """中和电子表格公式注入：非合法数值且以 =/+/-/@/\\t/\\r 开头的字符串加前缀单引号。"""
+    """中和电子表格公式注入：非合法数值且以 =/+/-/@/\\t/\\r/\\n 开头的字符串加前缀单引号。"""
     if not isinstance(val, str) or not val:
         return val
-    if val[0] in ("\t", "\r"):
+    if val[0] in ("\t", "\r", "\n"):
         return "'" + val
     stripped = val.lstrip(" \t\r\n")
     if not stripped or stripped[0] not in CSV_FORMULA_PREFIXES:
@@ -134,12 +134,13 @@ def _neutralize_csv_cell(val: Any) -> Any:
 
 
 def _neutralize_csv_formula_df(df: pd.DataFrame) -> pd.DataFrame:
-    """仅对字符串/对象列执行公式注入中和，保持数值列原始类型与精度不变。"""
+    """对动态列名与字符串/对象列执行公式注入中和，保持数值列原始类型与精度不变。"""
     out = df.copy()
     for col in out.columns:
         dtype = out[col].dtype
         if pd.api.types.is_object_dtype(dtype) or pd.api.types.is_string_dtype(dtype) or isinstance(dtype, pd.CategoricalDtype):
             out[col] = out[col].map(_neutralize_csv_cell)
+    out.columns = [_neutralize_csv_cell(c) if isinstance(c, str) else c for c in out.columns]
     return out
 
 

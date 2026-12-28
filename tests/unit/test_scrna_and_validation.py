@@ -646,6 +646,9 @@ def test_validation_missing_endpoint_cols_and_continuous_downgrade(tmp_path: Pat
     res_df = pd.read_csv(out_c / "tables/validation_results.csv")
     assert list(res_df["model"]) == ["univariate_linear"]
     assert val_mod._strip_ensembl_version("ENSG00000123456.17") == "ENSG00000123456"
+    if os.name == "posix":
+        mode = (out_c / "tables/patient_scores.csv").stat().st_mode & 0o777
+        assert mode == 0o600, f"patient_scores.csv 在 POSIX 平台须为 0o600，实际为 {oct(mode)}"
 
 
 # ---------------------------------------------------------------------------
@@ -1071,6 +1074,9 @@ def test_csv_formula_injection_neutralization_preserves_numbers(tmp_path: Path) 
                 "COL1A1",
             ],
             "num_val": [-1.23, 2.5, 0.0, 1.5, -0.004, 3.14, -9.9, 100.0, 42.0],
+            "=SUM(A1:A2)": [1] * 9,
+            "@evil_col": ["ok"] * 9,
+            "patient_id": [f"P{i}" for i in range(9)],
         }
     )
 
@@ -1089,6 +1095,11 @@ def test_csv_formula_injection_neutralization_preserves_numbers(tmp_path: Path) 
         assert reloaded.loc[7, "label"] == "+2.5"
         assert reloaded.loc[8, "label"] == "COL1A1"
         assert np.allclose(reloaded["num_val"].values, df["num_val"].values)
+        # 恶意动态列名须被前缀单引号中和，正常列名不受影响
+        assert "'=SUM(A1:A2)" in reloaded.columns
+        assert "'@evil_col" in reloaded.columns
+        assert "patient_id" in reloaded.columns
+        assert "num_val" in reloaded.columns
 
 
 def test_singlecell_symlink_and_manifest_relative_traversal_blocked(tmp_path: Path) -> None:

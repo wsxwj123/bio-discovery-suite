@@ -80,7 +80,40 @@ INDIVIDUAL_TABLE_FILENAME_TOKENS: tuple[str, ...] = (
     "metadata",
 )
 INDIVIDUAL_TABLE_COLUMN_NAMES: frozenset[str] = frozenset(
-    {"patient_id", "sample_id", "patient_name", "barcode", "submitter_id"}
+    {
+        "patient_id",
+        "sample_id",
+        "patient_name",
+        "barcode",
+        "submitter_id",
+        "case_id",
+        "patient",
+        "donor_id",
+        "subject_id",
+        "gsm",
+        "geo_accession",
+        "sample",
+        "mrn",
+        "hospital_id",
+        "name",
+        "full_name",
+        "phone",
+        "mobile",
+        "email",
+        "address",
+        "id_card",
+        "ssn",
+        "dob",
+        "birth_date",
+        "姓名",
+        "患者姓名",
+        "身份证",
+        "手机号",
+        "电话",
+        "住址",
+        "住院号",
+        "病案号",
+    }
 )
 INDIVIDUAL_TABLE_PRIVACY_NOTE = (
     "（含患者个体级明细，按隐私隔离规则仅离线归档于本地 audit_bundle/tables/，主报告不展示行级明细）"
@@ -1495,6 +1528,11 @@ def cmd_report(args: argparse.Namespace) -> int:
             # 对最终脱敏落盘文件重算 SHA-256，确保 manifest 哈希与实际归档文件严格一致
             archived_sha = _sha256_file(dst)
             table_info = _inspect_table_for_report(dst)
+            if table_info["is_individual"] and os.name == "posix":
+                try:
+                    os.chmod(dst, 0o600)
+                except OSError:
+                    pass
             archived_tables.append(
                 {
                     "run_id": r["run_id"],

@@ -387,16 +387,16 @@ def _resolve_safe_matrix_path(raw_path: str, base_dir: Path | None = None) -> Pa
 
 
 def _sanitize_spreadsheet_text(val: str) -> str:
-    """中和 Excel 公式注入（CSV/XLSX injection）：非纯数字且以危险字符开头时前缀单引号。"""
+    """中和 Excel 公式注入（CSV/XLSX injection）：非纯数字且（含前导空白/换行后）以危险字符开头时前缀单引号。"""
     if not val:
         return val
-    stripped_spaces = val.lstrip(" ")
+    stripped_ws = val.lstrip(" \t\r\n")
     starts_dangerous = val[0] in SPREADSHEET_FORMULA_PREFIXES or (
-        bool(stripped_spaces) and stripped_spaces[0] in SPREADSHEET_FORMULA_PREFIXES
+        bool(stripped_ws) and stripped_ws[0] in SPREADSHEET_FORMULA_PREFIXES
     )
     if not starts_dangerous:
         return val
-    if val[0] not in ("\t", "\r") and PURE_NUMBER_RE.match(val.strip()):
+    if val[0] not in ("\t", "\r", "\n") and PURE_NUMBER_RE.match(val.strip()):
         return val
     return f"'{val}"
 
@@ -1601,7 +1601,7 @@ def cmd_download(args: argparse.Namespace) -> int:
         resolved_fname = Path(fname).name if fname else _derive_safe_filename(norm_url, idx)
         if not resolved_fname or resolved_fname in {".", ".."}:
             resolved_fname = f"download_{idx:03d}.dat"
-        if not fname and os.path.normcase(resolved_fname) in used_names:
+        if os.path.normcase(resolved_fname) in used_names:
             p_obj = Path(resolved_fname)
             suffixes = p_obj.suffixes
             if len(suffixes) >= 2 and suffixes[-1].lower() == ".gz":

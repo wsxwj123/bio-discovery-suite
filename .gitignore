@@ -13,8 +13,11 @@ build/
 
 # Analysis outputs & raw biomedical data (never commit patient/expression data)
 bio-output/
+audit_bundle/
 data/
 raw_data/
+*patient_scores*.csv
+screening_result.json
 clinical_check*.xlsx
 *核对表*.xlsx
 *临床补表*.xlsx

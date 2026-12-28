@@ -1249,6 +1249,8 @@ def test_excel_formula_injection_neutralization_and_blank_preserved(tmp_path: Pa
     assert cohort._sanitize_spreadsheet_text("  =1+1").startswith("'")
     assert cohort._sanitize_spreadsheet_text("\t=1+1").startswith("'")
     assert cohort._sanitize_spreadsheet_text("\r-1").startswith("'")
+    assert cohort._sanitize_spreadsheet_text("\n=1+1").startswith("'")
+    assert cohort._sanitize_spreadsheet_text(" \n\t+cmd").startswith("'")
     assert cohort._sanitize_spreadsheet_text("-1.23") == "-1.23"
     assert cohort._sanitize_spreadsheet_text("+42.5") == "+42.5"
     assert cohort._sanitize_spreadsheet_text("naive") == "naive"
@@ -1411,6 +1413,9 @@ def test_plotting_blocks_individual_level_table_preview_but_keeps_summary_table(
     pd.DataFrame(
         [{"sample_id": "SAMPLE_SECRET_999", "group": "case", "age": 16}]
     ).to_csv(run_dir / "tables/custom_export.csv", index=False)
+    pd.DataFrame(
+        [{"case_id": "CASE_SECRET_777", "住院号": "HOSP_888", "value": 3.5}]
+    ).to_csv(run_dir / "tables/expanded_fields.csv", index=False)
 
     img = Image.new("RGB", (600, 400), color=(240, 244, 248))
     img.save(run_dir / "figures/km.png", format="PNG", dpi=(300, 300))
@@ -1427,6 +1432,7 @@ def test_plotting_blocks_individual_level_table_preview_but_keeps_summary_table(
                     "tables/validation_results.csv",
                     "tables/patient_scores.csv",
                     "tables/custom_export.csv",
+                    "tables/expanded_fields.csv",
                 ],
                 "figures": [{"id": "km", "png": "figures/km.png", "svg": "figures/km.svg"}],
             },
@@ -1474,10 +1480,20 @@ def test_plotting_blocks_individual_level_table_preview_but_keeps_summary_table(
         assert "PAT_SECRET_001" not in text
         assert "PAT_SECRET_002" not in text
         assert "SAMPLE_SECRET_999" not in text
+        assert "CASE_SECRET_777" not in text
+        assert "HOSP_888" not in text
         assert "含患者个体级明细，按隐私隔离规则仅离线归档于本地 audit_bundle/tables/，主报告不展示行级明细" in text
         # 汇总级统计表正常预览
         assert "validation_results.csv" in text
         assert "2.1" in text
+
+    # M1: POSIX 下个体级归档底表收紧为 0o600
+    if os.name == "posix":
+        manifest = json.loads((out_dir / "audit_bundle/bundle_manifest.json").read_text(encoding="utf-8"))
+        for entry in manifest["tables"]:
+            if entry["is_individual"]:
+                archived_p = out_dir / entry["rel_path"]
+                assert (os.stat(archived_p).st_mode & 0o777) == 0o600
 
 
 def test_proxy_userinfo_and_case_insensitive_secret_redaction(
@@ -1544,6 +1560,24 @@ def test_download_duplicate_filenames_deduped_and_posix_screen_permissions(
     assert rc == 0
     assert written_names == ["counts.tsv.gz", "counts_02.tsv.gz", "counts_03.tsv.gz"]
     assert len(set(written_names)) == 3
+
+    # S1: --urls-file 显式指定重复 filename 也强制去重防覆写
+    written_names.clear()
+    urls_json = tmp_path / "dup_explicit_urls.json"
+    urls_json.write_text(
+        json.dumps(
+            [
+                {"url": "https://ftp.ncbi.nlm.nih.gov/geo/a.tsv", "filename": "same.tsv"},
+                {"url": "https://ftp.ncbi.nlm.nih.gov/geo/b.tsv", "filename": "same.tsv"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    rc_explicit = cohort.main(
+        ["download", "--urls-file", str(urls_json), "--output-dir", str(tmp_path / "dl_exp"), "--json"]
+    )
+    assert rc_explicit == 0
+    assert written_names == ["same.tsv", "same_02.tsv"]
 
     # 验证 screen 写出 screening_result.json 在 POSIX 下权限为 0o600
     in_csv = tmp_path / "perm_in.csv"
