@@ -25,8 +25,11 @@ import hashlib
 import io
 import json
 import math
+import os
 import re
+import stat
 import sys
+import urllib.parse
 import warnings
 from datetime import datetime, timezone
 from pathlib import Path
@@ -57,11 +60,142 @@ from plotting import (  # noqa: E402
     EXIT_INTERNAL,
     EXIT_OK,
     HIGH_LOW_COLORS,
+    SENSITIVE_ENV_VARS,
+    PlottingError,
     apply_academic_style,
-    redact_obj,
-    redact_text,
     save_figure,
 )
+from plotting import redact_text as _base_redact_text  # noqa: E402
+
+PROXY_URL_CRED_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s\"'<>]+@")
+PERCENT_HEX_RE = re.compile(r"%[0-9A-Fa-f]{2}")
+CSV_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@")
+
+
+def _collect_extra_secret_variants() -> list[str]:
+    variants: set[str] = set()
+    for var_name in SENSITIVE_ENV_VARS:
+        raw = os.environ.get(var_name, "")
+        if not raw or len(raw) < 3:
+            continue
+        variants.add(raw)
+        for enc in (
+            urllib.parse.quote(raw, safe=""),
+            urllib.parse.quote(raw),
+            urllib.parse.quote_plus(raw),
+        ):
+            variants.add(enc)
+            variants.add(PERCENT_HEX_RE.sub(lambda m: m.group(0).lower(), enc))
+    return sorted(variants, key=len, reverse=True)
+
+
+def redact_text(text: str) -> str:
+    """脱敏代理 URL 凭据、查询参数密钥及敏感环境变量（含编码与大小写变体）。"""
+    if not text:
+        return text
+    cleaned = _base_redact_text(text)
+    cleaned = PROXY_URL_CRED_RE.sub(r"\1[REDACTED]@", cleaned)
+    for secret in _collect_extra_secret_variants():
+        if len(secret) >= 6:
+            cleaned = re.sub(re.escape(secret), "[REDACTED]", cleaned, flags=re.IGNORECASE)
+        elif secret in cleaned:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
+def redact_obj(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return redact_text(obj)
+    if isinstance(obj, dict):
+        return {redact_text(str(k)): redact_obj(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [redact_obj(x) for x in obj]
+    if isinstance(obj, tuple):
+        return [redact_obj(x) for x in obj]
+    if isinstance(obj, float) and (math.isnan(obj) or math.isinf(obj)):
+        return None
+    return obj
+
+
+def _neutralize_csv_cell(val: Any) -> Any:
+    """中和电子表格公式注入：非合法数值且以 =/+/-/@/\\t/\\r 开头的字符串加前缀单引号。"""
+    if not isinstance(val, str) or not val:
+        return val
+    if val[0] in ("\t", "\r"):
+        return "'" + val
+    stripped = val.lstrip(" \t\r\n")
+    if not stripped or stripped[0] not in CSV_FORMULA_PREFIXES:
+        return val
+    try:
+        num = float(stripped)
+        if math.isfinite(num):
+            return val
+    except ValueError:
+        pass
+    return "'" + val
+
+
+def _neutralize_csv_formula_df(df: pd.DataFrame) -> pd.DataFrame:
+    """仅对字符串/对象列执行公式注入中和，保持数值列原始类型与精度不变。"""
+    out = df.copy()
+    for col in out.columns:
+        dtype = out[col].dtype
+        if pd.api.types.is_object_dtype(dtype) or pd.api.types.is_string_dtype(dtype) or isinstance(dtype, pd.CategoricalDtype):
+            out[col] = out[col].map(_neutralize_csv_cell)
+    return out
+
+
+def _normalize_darwin_system_alias(abs_path: Path) -> Path:
+    """在 macOS 上将系统自带根别名（/var、/tmp、/etc）映射为 /private/*，避免误杀合法临时目录。"""
+    if sys.platform != "darwin":
+        return abs_path
+    parts = abs_path.parts
+    if len(parts) >= 2 and parts[0] == "/" and parts[1] in {"var", "tmp", "etc"}:
+        return Path("/private", *parts[1:])
+    return abs_path
+
+
+def _check_no_symlink_components(
+    path: Path,
+    label: str,
+    *,
+    must_exist: bool,
+    error_code: str,
+) -> None:
+    """逐级 os.lstat 检查路径及其父目录，严禁读取或写入任何符号链接（symlink）。"""
+    abs_path = Path(os.path.normpath(os.path.abspath(str(path))))
+    check_path = _normalize_darwin_system_alias(abs_path)
+    cur = Path(check_path.anchor)
+    for part in check_path.parts[1:]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError as exc:
+            if must_exist:
+                raise ValidationError(
+                    exit_code=EXIT_DATA,
+                    error_code="INPUT_FILE_NOT_FOUND",
+                    reason=f"找不到所需的{label}文件或目录：{path.name}",
+                    suggestion=f"请核对{label}路径是否正确且目标存在后重试。",
+                    details={"label": label},
+                ) from exc
+            return
+        if stat.S_ISLNK(st.st_mode):
+            raise ValidationError(
+                exit_code=EXIT_DATA,
+                error_code=error_code,
+                reason=f"安全门禁拦截了符号链接（symlink）路径：{label}（`{cur.name}`），严禁读取或覆写符号链接。",
+                suggestion="请移除路径及其父目录中的符号链接，改用真实常规文件或目录后重试。",
+                details={"label": label, "symlink_segment": cur.name},
+            )
+
+
+def _assert_safe_input_path(path: Path, label: str) -> None:
+    _check_no_symlink_components(path, label, must_exist=True, error_code="INPUT_SYMLINK_FORBIDDEN")
+
+
+def _assert_safe_write_target(path: Path, label: str) -> None:
+    _check_no_symlink_components(path, label, must_exist=False, error_code="OUTPUT_SYMLINK_FORBIDDEN")
 
 # ---------------------------------------------------------------------------
 # 常量与固定因果边界声明
@@ -191,14 +325,25 @@ def _sha256_file(path: Path) -> str:
 
 
 def _sha256_path(path: Path) -> str:
+    _assert_safe_input_path(path, f"输入路径（{path.name}）")
     if path.is_file():
         return _sha256_file(path)
     if path.is_dir():
         h = hashlib.sha256()
-        files = sorted(
-            (p for p in path.rglob("*") if p.is_file() and not p.name.startswith(".")),
+        all_entries = sorted(
+            (p for p in path.rglob("*") if not p.name.startswith(".")),
             key=lambda p: p.relative_to(path).as_posix(),
         )
+        for entry in all_entries:
+            if stat.S_ISLNK(os.lstat(entry).st_mode):
+                raise ValidationError(
+                    exit_code=EXIT_DATA,
+                    error_code="INPUT_SYMLINK_FORBIDDEN",
+                    reason=f"安全门禁拦截了目录 `{path.name}` 中的符号链接子项 `{entry.name}`。",
+                    suggestion="请移除目录中的符号链接文件或子目录后重试。",
+                    details={"dir": path.name, "symlink_entry": entry.name},
+                )
+        files = [p for p in all_entries if p.is_file()]
         for fp in files:
             h.update(fp.relative_to(path).as_posix().encode("utf-8"))
             h.update(b"\x00")
@@ -211,15 +356,18 @@ def _sha256_path(path: Path) -> str:
 
 
 def _write_json(path: Path, obj: Any) -> None:
+    _assert_safe_write_target(path, path.name)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="\n") as fh:
         fh.write(redact_text(json.dumps(redact_obj(obj), ensure_ascii=False, indent=2)) + "\n")
 
 
 def _write_csv(path: Path, df: pd.DataFrame) -> None:
+    _assert_safe_write_target(path, path.name)
     path.parent.mkdir(parents=True, exist_ok=True)
+    safe_df = _neutralize_csv_formula_df(df)
     buf = io.StringIO()
-    df.to_csv(buf, index=False, lineterminator="\n")
+    safe_df.to_csv(buf, index=False, lineterminator="\n")
     with path.open("w", encoding="utf-8", newline="\n") as fh:
         fh.write(redact_text(buf.getvalue()))
 
@@ -258,6 +406,7 @@ def _detect_col(df: pd.DataFrame, explicit: str | None, candidates: tuple[str, .
 
 
 def _read_metadata(path: Path) -> pd.DataFrame:
+    _assert_safe_input_path(path, "临床元数据")
     if not path.is_file():
         raise ValidationError(
             exit_code=EXIT_DATA,
@@ -285,6 +434,7 @@ def _read_metadata(path: Path) -> pd.DataFrame:
 
 
 def _load_signature_genes(sig_path: Path) -> list[str]:
+    _assert_safe_input_path(sig_path, "特征基因")
     if not sig_path.is_file():
         raise ValidationError(
             exit_code=EXIT_DATA,
@@ -402,19 +552,23 @@ def _load_bulk_matrix(
     sample_col: str,
     norm_col: str,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    if not matrix_path.exists():
-        raise ValidationError(
-            exit_code=EXIT_DATA,
-            error_code="MATRIX_NOT_FOUND",
-            reason=f"找不到表达矩阵文件或目录：{matrix_path}",
-            suggestion="请核对 `--matrix` 路径是否正确后重试。",
-        )
+    _assert_safe_input_path(matrix_path, "表达矩阵")
 
     if matrix_path.is_dir():
-        tsv_files = sorted(
-            p for p in matrix_path.iterdir()
-            if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in {".tsv", ".txt", ".gz"}
-        )
+        tsv_files: list[Path] = []
+        for p in sorted(matrix_path.iterdir()):
+            if p.name.startswith("."):
+                continue
+            if p.is_symlink() or stat.S_ISLNK(os.lstat(p).st_mode):
+                raise ValidationError(
+                    exit_code=EXIT_DATA,
+                    error_code="INPUT_SYMLINK_FORBIDDEN",
+                    reason=f"安全门禁拦截了 GDC 表达矩阵目录 `{matrix_path.name}` 中的符号链接文件 `{p.name}`。",
+                    suggestion="请移除目录内的符号链接，改用真实常规 TSV 文件后重试。",
+                    details={"dir": matrix_path.name, "symlink_file": p.name},
+                )
+            if p.is_file() and p.suffix.lower() in {".tsv", ".txt", ".gz"}:
+                tsv_files.append(p)
         if not tsv_files:
             raise ValidationError(
                 exit_code=EXIT_DATA,
@@ -506,6 +660,7 @@ def _apply_gene_map_and_normalize_index(
     mapped_ids = list(stripped_ids)
     n_mapped_by_table = 0
     if gene_map_path is not None:
+        _assert_safe_input_path(gene_map_path, "跨平台基因映射表")
         if not gene_map_path.is_file():
             raise ValidationError(
                 exit_code=EXIT_DATA,
@@ -794,23 +949,26 @@ def _align_patients_and_filter(
         real_excl_col = _detect_col(df, exclude_baseline_event_col, (exclude_baseline_event_col,))
         assert real_excl_col is not None
         excl_flags = _parse_binary_series(df[real_excl_col], real_excl_col, allow_missing=True)
-        # 严禁先删 =1 行掩盖冲突：先按 patient_col 核查同一患者是否同时存在 1 与 0
-        for pid, grp_idx in df.groupby(patient_col, sort=False).groups.items():
+        # 严禁先删 =1 行掩盖冲突：先按 patient_col 核查同一患者是否同时存在 1 与 0（报错严禁泄露个体 patient_id 与原值）
+        conflict_pts = 0
+        for _pid, grp_idx in df.groupby(patient_col, sort=False).groups.items():
             pt_flags = excl_flags.loc[grp_idx].dropna().unique().tolist()
             if len(pt_flags) > 1:
-                examples = sorted({_clean_str(v) for v in df.loc[grp_idx, real_excl_col].tolist() if _clean_str(v)})[:4]
-                raise ValidationError(
-                    exit_code=EXIT_DATA,
-                    error_code="CONFLICTING_PATIENT_OUTCOME",
-                    reason=(
-                        f"患者 `{pid}` 在初诊事件剔除列 `{real_excl_col}` 中同时存在互相冲突的记录"
-                        f"（{', '.join(examples)}），严禁静默删行或双计入队列。"
-                    ),
-                    suggestion=(
-                        f"请核查临床表中患者 `{pid}` 的 `{real_excl_col}` 字段并统一为一致状态后重试。"
-                    ),
-                    details={"patient_id": str(pid), "column": real_excl_col, "conflicting_values": examples},
-                )
+                conflict_pts += 1
+        if conflict_pts > 0:
+            raise ValidationError(
+                exit_code=EXIT_DATA,
+                error_code="CONFLICTING_PATIENT_OUTCOME",
+                reason=(
+                    f"检测到 {conflict_pts} 例患者在初诊事件剔除列 `{real_excl_col}` 中同时存在互相冲突的非空记录，"
+                    "严禁静默删行或双计入队列。"
+                ),
+                suggestion=(
+                    f"请在本地临床原表中核对 `{real_excl_col}` 列的冲突病例并统一为一致状态后重试"
+                    "（出于隐私隔离要求，终端报错不展示具体患者编号及原始临床取值）。"
+                ),
+                details={"column": real_excl_col, "conflict_patient_count": conflict_pts},
+            )
         excluded_pids = set(df.loc[excl_flags == 1.0, patient_col].tolist())
         n_excluded_baseline_event = len(excluded_pids)
         df = df.loc[~df[patient_col].isin(excluded_pids)].copy()
@@ -833,6 +991,7 @@ def _align_patients_and_filter(
     patient_expr_map: dict[str, pd.Series] = {}
     patient_meta_rows: list[dict[str, Any]] = []
     n_duplicate_tech_samples = 0
+    conflict_counts_by_col: dict[str, int] = {}
 
     for pid, grp in df.groupby(patient_col, sort=False):
         sids = grp[sample_col].tolist()
@@ -844,7 +1003,7 @@ def _align_patients_and_filter(
 
         row_dict = grp.iloc[0].to_dict()
         if len(grp) > 1:
-            # 复核关键临床结局列在同患者多条重复行之间是否完全一致
+            # 复核关键临床结局列在同患者多条重复行之间是否完全一致（报错严禁泄露个体 patient_id 与原值）
             for col in resolved_outcome_cols:
                 non_empty_pairs = [
                     (raw_val, _canonicalize_outcome_value(raw_val))
@@ -853,20 +1012,8 @@ def _align_patients_and_filter(
                 ]
                 unique_keys = {k for _, k in non_empty_pairs}
                 if len(unique_keys) > 1:
-                    examples = sorted({str(v).strip() for v, _ in non_empty_pairs})[:4]
-                    raise ValidationError(
-                        exit_code=EXIT_DATA,
-                        error_code="CONFLICTING_PATIENT_OUTCOME",
-                        reason=(
-                            f"患者 `{pid}` 在同病程多条样本记录中，临床结局列 `{col}` 存在互相冲突的取值"
-                            f"（{', '.join(examples)}），严禁静默覆盖或猜测。"
-                        ),
-                        suggestion=(
-                            f"请核查临床元数据中患者 `{pid}` 的 `{col}` 记录并修正冲突，"
-                            "或先运行 `cohort.py template` 生成中文补表人工确认后重试。"
-                        ),
-                        details={"patient_id": str(pid), "column": col, "conflicting_values": examples},
-                    )
+                    conflict_counts_by_col[col] = conflict_counts_by_col.get(col, 0) + 1
+                    continue
                 if len(unique_keys) == 1 and not _clean_str(row_dict.get(col)):
                     # 首行为空但同患者另一条记录有唯一非空值，回填该唯一非空值
                     row_dict[col] = non_empty_pairs[0][0]
@@ -881,6 +1028,28 @@ def _align_patients_and_filter(
 
         row_dict[patient_col] = str(pid)
         patient_meta_rows.append(row_dict)
+
+    if conflict_counts_by_col:
+        first_col = next(iter(conflict_counts_by_col))
+        total_conflict_pts = max(conflict_counts_by_col.values())
+        cols_desc = "、".join(f"`{c}`({cnt} 例)" for c, cnt in conflict_counts_by_col.items())
+        raise ValidationError(
+            exit_code=EXIT_DATA,
+            error_code="CONFLICTING_PATIENT_OUTCOME",
+            reason=(
+                f"检测到同病程多样本患者在临床结局列存在互相冲突的非空取值：{cols_desc}，"
+                "严禁静默覆盖或猜测。"
+            ),
+            suggestion=(
+                "请在本地临床原表中核对并修正冲突病例，或先运行 `cohort.py template` 生成中文补表人工确认后重试"
+                "（出于隐私隔离要求，终端报错不展示具体患者编号及原始临床取值）。"
+            ),
+            details={
+                "column": first_col,
+                "conflict_patient_count": total_conflict_pts,
+                "conflicts_by_column": conflict_counts_by_col,
+            },
+        )
 
     pt_expr = pd.DataFrame(patient_expr_map)
     pt_meta = pd.DataFrame(patient_meta_rows).reset_index(drop=True)
@@ -1692,6 +1861,16 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
     tables_dir = out_dir / "tables"
     figures_dir = out_dir / "figures"
 
+    # 前置安全门禁：所有输出目录与输入路径执行逐级 lstat 拒绝 symlink
+    _assert_safe_write_target(out_dir, "输出目录（--output-dir）")
+    _assert_safe_write_target(tables_dir, "底表输出目录（tables）")
+    _assert_safe_write_target(figures_dir, "图表输出目录（figures）")
+    _assert_safe_input_path(matrix_path, "表达矩阵（--matrix）")
+    _assert_safe_input_path(meta_path, "临床元数据（--metadata）")
+    _assert_safe_input_path(sig_path, "特征基因（--signature）")
+    if gene_map_path is not None:
+        _assert_safe_input_path(gene_map_path, "跨平台基因映射表（--gene-map）")
+
     # 1. 读取元数据、特征基因与表达矩阵
     meta_df = _read_metadata(meta_path)
     sample_col = _detect_col(meta_df, args.sample_col, ("sample_id", "sample", "barcode", "geo_accession", "file_name"))
@@ -1942,6 +2121,15 @@ def main(argv: list[str] | None = None) -> int:
         )
     except ValidationError as exc:
         return _emit_error(exc, wants_json)
+    except PlottingError as exc:
+        err = ValidationError(
+            exit_code=exc.exit_code,
+            error_code=exc.error_code,
+            reason=exc.reason,
+            suggestion=exc.suggestion,
+            details=exc.details,
+        )
+        return _emit_error(err, wants_json)
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else EXIT_OK
     except Exception as exc:

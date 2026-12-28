@@ -69,43 +69,7 @@ cd bio-discovery-suite
 - **核心轻量安装（默认）**：`pip install -e .`（仅安装 `numpy`、`pandas`、`h5py`、`openpyxl`），适合先做公开库筛选、断点下载、按需中文 Excel 补表与数据质量体检。
 - **完整分析安装（按需）**：`pip install -e ".[analysis]"`，在核心依赖基础上追加单细胞分析、患者级 Pseudobulk 差异（`pydeseq2>=0.5.0,<0.7.0`，兼容 Python 3.10/3.11）、通路富集、生存/临床结局回归与学术绘图库。
 
-### 方案一：使用 `uv` 安装（推荐，速度快、环境干净）
-
-**macOS / Linux：**
-
-```bash
-# 1. 若尚未安装 uv，先安装 uv
-curl -LsSf https://astral.sh/uv/install.sh | sh
-
-# 2. 创建并激活 Python 3.10 虚拟环境
-uv venv --python 3.10 .venv
-source .venv/bin/activate
-
-# 3. 安装核心依赖（默认）
-uv pip install -e .
-
-# 4. 需要运行单细胞、统计验证与自动绘图时，按需安装完整分析依赖
-uv pip install -e ".[analysis]"
-```
-
-**Windows（PowerShell）：**
-
-```powershell
-# 1. 若尚未安装 uv，先安装 uv
-powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-
-# 2. 创建并激活 Python 3.10 虚拟环境
-uv venv --python 3.10 .venv
-.\.venv\Scripts\Activate.ps1
-
-# 3. 安装核心依赖（默认）
-uv pip install -e .
-
-# 4. 按需安装完整分析依赖
-uv pip install -e ".[analysis]"
-```
-
-### 方案二：使用标准 `python -m venv` + `pip`（无需额外工具）
+### 方案一：使用标准 `python -m venv` + `pip`（优先推荐，零额外安装工具）
 
 **macOS / Linux：**
 
@@ -114,7 +78,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 pip install -e .
-# 按需安装完整分析依赖：
+# 需要运行单细胞、统计验证与自动绘图时，按需安装完整分析依赖：
 pip install -e ".[analysis]"
 ```
 
@@ -127,6 +91,45 @@ python -m pip install --upgrade pip
 pip install -e .
 # 按需安装完整分析依赖：
 pip install -e ".[analysis]"
+```
+
+### 方案二：使用 `uv` 加速安装（优先通过系统包管理器获取）
+
+**第一步：通过系统包管理器安装 `uv`（优先推荐）**
+
+- macOS（Homebrew）：
+  ```bash
+  brew install uv
+  ```
+- Windows（WinGet，PowerShell）：
+  ```powershell
+  winget install --id=astral-sh.uv
+  ```
+
+> **快捷脚本备选**：若当前系统未配置 Homebrew / WinGet，也可以使用官方安装脚本（**请仅在确认域名为官方 `astral.sh` 后执行**）：
+> - macOS / Linux：`curl -LsSf https://astral.sh/uv/install.sh | sh`
+> - Windows（PowerShell）：`powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`
+
+**第二步：创建虚拟环境并安装依赖**
+
+**macOS / Linux：**
+
+```bash
+uv venv --python 3.10 .venv
+source .venv/bin/activate
+uv pip install -e .
+# 按需安装完整分析依赖：
+uv pip install -e ".[analysis]"
+```
+
+**Windows（PowerShell）：**
+
+```powershell
+uv venv --python 3.10 .venv
+.\.venv\Scripts\Activate.ps1
+uv pip install -e .
+# 按需安装完整分析依赖：
+uv pip install -e ".[analysis]"
 ```
 
 ### 国内网络与代理环境提示

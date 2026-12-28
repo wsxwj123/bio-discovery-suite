@@ -15,6 +15,9 @@ build/
 bio-output/
 data/
 raw_data/
+clinical_check*.xlsx
+*核对表*.xlsx
+*临床补表*.xlsx
 *.h5ad
 *.rds
 *.loom
