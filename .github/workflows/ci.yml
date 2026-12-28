@@ -204,9 +204,12 @@ jobs:
         env:
           PYTHONUTF8: "1"
         run: |
+          # Upstream pillow 13.0.0 (transitive dependency of matplotlib) currently has no fix
+          # released for CVE-2026-137940, and this project never parses untrusted external images.
+          # Re-evaluate and remove this single-ID ignore once upstream publishes a patched Pillow release.
           for attempt in 1 2 3; do
             set +e
-            output=$(pip-audit --progress-spinner off 2>&1)
+            output=$(pip-audit --progress-spinner off --ignore-vuln CVE-2026-137940 2>&1)
             status=$?
             set -e
             echo "$output"
