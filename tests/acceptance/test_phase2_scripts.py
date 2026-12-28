@@ -2208,11 +2208,13 @@ def test_18_plotting_report_full_chain_five_sections_and_xss_safety(
     assert audit_bundle.is_dir() and any(audit_bundle.rglob("*")), "audit_bundle/ 不能为空"
     assert summary_json.is_file() and summary_json.stat().st_size > 20
 
-    # 校验 report.md 覆盖 5 栏核心结论（发现了什么/能信几分/哪些解释站不住脚/值不值得投湿实验/优先做什么实验）
+    # 校验 report.md 覆盖书面化 5 栏核心结论（核心发现/证据可信度/解释边界与局限/湿实验投入评估/后续建议）
     md_text = report_md.read_text(encoding="utf-8")
-    assert "发现了什么" in md_text or "已确认" in md_text
-    assert "局限" in md_text or "站不住脚" in md_text
-    assert "湿实验" in md_text
+    assert "核心发现" in md_text, "report.md 缺少书面化栏目：核心发现"
+    assert "可信度" in md_text, "report.md 缺少书面化栏目：证据可信度"
+    assert "局限" in md_text or "解释边界" in md_text, "report.md 缺少书面化栏目：解释边界与局限"
+    assert "湿实验" in md_text, "report.md 缺少书面化栏目：湿实验投入评估"
+    assert "后续建议" in md_text or "建议" in md_text, "report.md 缺少书面化栏目：后续建议"
 
     # 校验 report.html 安全红线：XSS 全量转义、图片仅相对路径 <img src>、严禁内联 <svg
     html_text = report_html.read_text(encoding="utf-8")
