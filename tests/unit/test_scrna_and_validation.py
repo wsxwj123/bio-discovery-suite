@@ -546,6 +546,12 @@ def test_validation_binary_perfect_separation_fallback_and_same_stage_replicate_
     assert summary["attrition"]["collapsed_same_stage_replicate_samples"] == 1
     assert summary["attrition"]["eligible_unique_patients"] == n_clean
     assert summary["interpretation_caveat"].strip()
+    assert any("L2" in w or "完全分离" in w for w in summary["warnings"]), (
+        f"完全分离启用 L2 兜底时必须写入 warnings: {summary['warnings']}"
+    )
+    # 校验输出文件严格 LF 换行（无 CRLF）
+    assert b"\r\n" not in (out_dir / "tables/validation_results.csv").read_bytes()
+    assert b"\r\n" not in (out_dir / "run_meta.json").read_bytes()
 
     res_df = pd.read_csv(out_dir / "tables/validation_results.csv")
     assert float(res_df.iloc[0]["or"]) > 1.5
@@ -640,3 +646,355 @@ def test_validation_missing_endpoint_cols_and_continuous_downgrade(tmp_path: Pat
     res_df = pd.read_csv(out_c / "tables/validation_results.csv")
     assert list(res_df["model"]) == ["univariate_linear"]
     assert val_mod._strip_ensembl_version("ENSG00000123456.17") == "ENSG00000123456"
+
+
+# ---------------------------------------------------------------------------
+# 三、回归单测：全基因基数 BH-FDR、同患跨组配对、嵌套 FDR、time==0 记账与冲突拦截
+# ---------------------------------------------------------------------------
+
+
+def test_singlecell_marker_bh_fdr_uses_full_genome_denominator(tmp_path: Path) -> None:
+    """标志基因 BH-FDR 须以全基因总数 n_genes 为分母，禁止初筛 Top 25 后缩水为 m=25。"""
+    n_genes = 2000
+    # 严格递增 p/rank 序列验证每个 rank 的精确下界 padj >= min(1.0, pval * n_genes / rank)
+    pvals = [1e-6 * (i ** 2) for i in range(1, 26)]
+    padjs = sc_mod._bh_adjust_with_total_tests(pvals, m_total=n_genes)
+    for rank, (p, q) in enumerate(zip(pvals, padjs, strict=True), start=1):
+        expected = min(1.0, p * n_genes / rank)
+        assert q >= expected - 1e-12, f"rank={rank} 时 padj={q} 小于全基因分母基准 {expected}"
+    # 对比错误 m=25 时会低估 80 倍
+    assert padjs[0] == pytest.approx(min(1.0, pvals[0] * n_genes / 1.0))
+    assert padjs[0] > pvals[0] * 25.0 * 10.0
+
+    # 端到端构造 120 个基因验证 cluster_markers.csv 中的 padj 使用全基因分母
+    rng = np.random.default_rng(123)
+    n_total_genes = 120
+    genes = ["COL1A1", "DCN", "CD3D", "CD3E"] + [f"BG{i:03d}" for i in range(n_total_genes - 4)]
+    mat = rng.poisson(1.5, size=(60, n_total_genes)).astype(np.float32)
+    mat[:30, 0] = rng.poisson(30, size=30)
+    mat[:30, 1] = rng.poisson(25, size=30)
+    mat[30:, 2] = rng.poisson(30, size=30)
+    mat[30:, 3] = rng.poisson(25, size=30)
+    adata = ad.AnnData(
+        X=sparse.csr_matrix(mat),
+        obs=pd.DataFrame({"cluster": ["0"] * 30 + ["1"] * 30}, index=[f"C{i}" for i in range(60)]),
+        var=pd.DataFrame(index=genes),
+    )
+    sc_mod._sparse_normalize_log1p(adata)
+    cm_df, _, _ = sc_mod._annotate_and_find_markers(
+        adata, {"Fibroblast": ["COL1A1", "DCN"], "T_cell": ["CD3D", "CD3E"]}, {}
+    )
+    for _, grp in cm_df.groupby("cluster"):
+        sorted_grp = grp.sort_values("pvalue", kind="mergesort").reset_index(drop=True)
+        raw_p = sorted_grp["pvalue"].values
+        ranks = np.arange(1, len(raw_p) + 1, dtype=np.float64)
+        expected_q = np.clip(np.minimum.accumulate((raw_p * n_total_genes / ranks)[::-1])[::-1], 0.0, 1.0)
+        assert np.allclose(sorted_grp["padj"].values, expected_q, atol=1e-12)
+
+
+def test_singlecell_same_patient_cross_group_paired_pseudobulk(tmp_path: Path) -> None:
+    """同一患者含 control + case（癌/癌旁配对）细胞时，须按 (patient_id, group) 拆分且自动配对建模。"""
+    rng = np.random.default_rng(314)
+    up_genes = [f"UPG{i:02d}" for i in range(1, 11)]
+    dn_genes = [f"DNG{i:02d}" for i in range(1, 7)]
+    hk_genes = [f"HK{i:02d}" for i in range(1, 21)]
+    genes = ["COL1A1", "DCN", "CD3D", "CD3E", "MT-CO1"] + up_genes + dn_genes + hk_genes
+    g_idx = {g: i for i, g in enumerate(genes)}
+
+    blocks = []
+    obs_rows = []
+    meta_rows = []
+    # 3 位独立患者，每位患者同时提供 control（癌旁）与 case（癌组织）细胞
+    for pid, bat_ctrl, bat_case in [("PT_A", "B1", "B2"), ("PT_B", "B2", "B1"), ("PT_C", "B1", "B2")]:
+        meta_rows.append({"patient_id": pid})
+        for grp, bat in [("control", bat_ctrl), ("case", bat_case)]:
+            n_fib, n_t = 16, 12
+            tot = n_fib + n_t
+            m = rng.poisson(1.2, size=(tot, len(genes))).astype(np.float32)
+            for g in hk_genes:
+                m[:, g_idx[g]] = rng.poisson(14, size=tot)
+            m[:, g_idx["MT-CO1"]] = rng.poisson(2, size=tot)
+            m[:n_fib, g_idx["COL1A1"]] = rng.poisson(55, size=n_fib)
+            m[:n_fib, g_idx["DCN"]] = rng.poisson(50, size=n_fib)
+            for g in up_genes:
+                m[:n_fib, g_idx[g]] = rng.poisson(48 if grp == "case" else 5, size=n_fib)
+            for g in dn_genes:
+                m[:n_fib, g_idx[g]] = rng.poisson(5 if grp == "case" else 42, size=n_fib)
+            m[n_fib:, g_idx["CD3D"]] = rng.poisson(55, size=n_t)
+            m[n_fib:, g_idx["CD3E"]] = rng.poisson(48, size=n_t)
+            blocks.append(sparse.csr_matrix(m))
+            for c in range(tot):
+                obs_rows.append(
+                    {"cell_id": f"{pid}_{grp}_C{c:03d}", "patient_id": pid, "group": grp, "batch": bat}
+                )
+
+    h5ad_path = tmp_path / "paired_within_patient.h5ad"
+    ad.AnnData(
+        X=sparse.vstack(blocks, format="csr"),
+        obs=pd.DataFrame(obs_rows).set_index("cell_id"),
+        var=pd.DataFrame(index=genes),
+    ).write_h5ad(h5ad_path)
+    meta_csv = tmp_path / "meta.csv"
+    pd.DataFrame(meta_rows).to_csv(meta_csv, index=False)
+
+    out_dir = tmp_path / "out_paired"
+    proc = _run_cli(
+        "singlecell.py",
+        [
+            "run",
+            "--input",
+            str(h5ad_path),
+            "--metadata",
+            str(meta_csv),
+            "--output-dir",
+            str(out_dir),
+            "--target-celltype",
+            "Fibroblast",
+            "--group-col",
+            "group",
+            "--control-group",
+            "control",
+            "--case-group",
+            "case",
+            "--patient-col",
+            "patient_id",
+            "--batch-col",
+            "batch",
+            "--min-cells-per-patient",
+            "5",
+            "--seed",
+            "42",
+            "--json",
+        ],
+    )
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    summary = json.loads((out_dir / "scrna_agent_summary.json").read_text("utf-8"))
+    pb = summary["pseudobulk"]
+    assert pb["pseudobulk_mode"] == "pydeseq2"
+    assert pb["n_control_patients"] == 3
+    assert pb["n_case_patients"] == 3
+    assert pb["n_pseudobulk_samples"] == 6
+    assert pb["n_paired_patients"] == 3
+    assert pb["paired_design_used"] is True
+    assert pb["design_formula"] == "~ _bds_pair + _bds_group"
+
+    de_df = pd.read_csv(out_dir / "tables/pseudobulk_de.csv")
+    up_rows = de_df[de_df["gene"].astype(str).str.startswith("UPG")]
+    assert not up_rows.empty and (up_rows["log2FoldChange"].astype(float) > 0).mean() >= 0.8
+
+
+def test_singlecell_explicit_zero_elimination_and_tiny_gene_pca() -> None:
+    """CSR 显式 0.0 不得虚增检出基因数，且 <=2 基因矩阵做稀疏 PCA 不抛 ValueError。"""
+    # 构造含大量显式 0.0 的 CSR 矩阵（每细胞仅 5 个非零基因，但显式塞入 10 个 0.0）
+    rows_idx, cols_idx, vals = [], [], []
+    for c in range(12):
+        for g in range(5):
+            rows_idx.append(c)
+            cols_idx.append(g)
+            vals.append(10.0)
+        for g in range(5, 15):
+            rows_idx.append(c)
+            cols_idx.append(g)
+            vals.append(0.0)  # 显式 0.0
+    x_with_zeros = sparse.csr_matrix((vals, (rows_idx, cols_idx)), shape=(12, 20), dtype=np.float32)
+    assert np.diff(x_with_zeros.indptr)[0] == 15  # 清理前被虚增为 15
+
+    adata = ad.AnnData(
+        X=x_with_zeros,
+        obs=pd.DataFrame({"matrix_id": ["M1"] * 12}, index=[f"C{i}" for i in range(12)]),
+        var=pd.DataFrame(index=[f"G{i}" for i in range(20)]),
+    )
+    warns: list[str] = []
+    filtered, _ = sc_mod._sparse_qc_filter(adata, warns)
+    assert (filtered.obs["n_genes_by_counts"] == 5).all(), "显式 0.0 必须被 eliminate_zeros 清理"
+
+    # 极小 2 基因矩阵不应触发 svds ValueError
+    tiny_x = sparse.csr_matrix(np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [2.0, 1.0]], dtype=np.float32))
+    pcs = sc_mod._sparse_pca(tiny_x, n_components=5, seed=42)
+    assert pcs.shape == (4, 2)
+
+
+def test_validation_separate_nested_bh_fdr_time_zero_attrition_and_n_prefix_genes(
+    tmp_path: Path,
+) -> None:
+    """嵌套单/多因素模型分族做 BH-FDR（不按 m=2 稀释）、time==0 损耗可追溯、N_ 合法基因不被误杀。"""
+    n = 44
+    rng = np.random.default_rng(55)
+    risk = np.linspace(-1.7, 1.7, n)
+    os_months = np.round(np.exp(3.2 - 0.8 * risk + rng.normal(0, 0.25, n)), 2)
+    # 故意将最后 2 例设为 time == 0，验证 attrition 记录 non_positive_time_dropped == 2
+    os_months[-2:] = 0.0
+    age = rng.integers(20, 70, size=n)
+
+    # 包含 N_ 开头的合法基因名 + GDC 4 项杂行 + HTSeq 杂行
+    sig_genes = ["N_VALID1", "N_VALID2", "SIG03", "SIG04", "SIG05", "SIG06", "SIG07", "SIG08"]
+    bg_genes = [f"BG{i:02d}" for i in range(1, 20)]
+    stat_rows = ["N_unmapped", "N_multimapping", "__no_feature"]
+    all_rows = stat_rows + sig_genes + bg_genes
+    samples = [f"S{i:02d}" for i in range(1, n + 1)]
+
+    data = rng.normal(6.0, 0.5, size=(len(all_rows), n))
+    for i, g in enumerate(all_rows):
+        if g in sig_genes:
+            data[i, :] += risk * 1.4
+    df_mat = pd.DataFrame(data, index=all_rows, columns=samples)
+    df_mat.insert(0, "gene", df_mat.index)
+    mat_csv = tmp_path / "mat_n_valid.csv"
+    df_mat.to_csv(mat_csv, index=False)
+
+    meta_csv = tmp_path / "meta_t0.csv"
+    pd.DataFrame(
+        {
+            "sample_id": samples,
+            "patient_id": [f"P{i:02d}" for i in range(1, n + 1)],
+            "os_months": os_months,
+            "os_event": [1] * 38 + [0] * 6,
+            "age": age,
+        }
+    ).to_csv(meta_csv, index=False)
+
+    # 故意构造第 2 列叫 probe、第 1 列叫 alias 的 gene_map 验证不会出现 src_col == dst_col
+    gm_csv = tmp_path / "gm_edge.csv"
+    pd.DataFrame(
+        [{"target_name": g, "probe": g} for g in sig_genes + bg_genes]
+    ).to_csv(gm_csv, index=False)
+
+    sig_json = tmp_path / "sig.json"
+    sig_json.write_text(json.dumps({"genes": sig_genes}), encoding="utf-8")
+
+    out_dir = tmp_path / "out_nested"
+    proc = _run_cli(
+        "validation.py",
+        [
+            "run",
+            "--matrix",
+            str(mat_csv),
+            "--metadata",
+            str(meta_csv),
+            "--signature",
+            str(sig_json),
+            "--gene-map",
+            str(gm_csv),
+            "--output-dir",
+            str(out_dir),
+            "--endpoint-type",
+            "time_to_event",
+            "--endpoint-name",
+            "OS",
+            "--time-col",
+            "os_months",
+            "--event-col",
+            "os_event",
+            "--covariates",
+            "age",
+            "--seed",
+            "42",
+            "--json",
+        ],
+    )
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+
+    # 1) N_VALID1 / N_VALID2 必须正常保留匹配，GDC/HTSeq 杂行被过滤
+    match_df = pd.read_csv(out_dir / "tables/gene_matching_summary.csv")
+    assert match_df["matched"].all(), "N_ 开头合法基因不得被误杀"
+
+    # 2) 单因素与多因素各自独立做 BH-FDR（单终点时各自 m=1，bh_fdr == p_value，不得混按 m=2 稀释）
+    res_df = pd.read_csv(out_dir / "tables/validation_results.csv")
+    assert set(res_df["model"]) == {"univariate_cox", "multivariate_cox"}
+    for _, row in res_df.iterrows():
+        assert float(row["bh_fdr"]) == pytest.approx(float(row["p_value"]), rel=1e-9, abs=1e-12)
+
+    # 3) time == 0 损耗精确记账并与人数差值严格吻合
+    meta = json.loads((out_dir / "run_meta.json").read_text("utf-8"))
+    scores_df = pd.read_csv(out_dir / "tables/patient_scores.csv")
+    assert meta["attrition"]["non_positive_time_dropped"] == 2
+    assert meta["attrition"]["final_modeled_patients"] == len(scores_df) - 2
+    assert any("<= 0" in w for w in meta["warnings"])
+
+
+def test_validation_conflicting_patient_outcome_blocked_and_blank_first_row_filled(
+    tmp_path: Path,
+) -> None:
+    """同患者同病程重复行：临床结局冲突返回退出码 20；首行空但次行唯一非空则正确回填。"""
+    rng = np.random.default_rng(88)
+    sig_genes = [f"SG{i:02d}" for i in range(1, 9)]
+    bg_genes = [f"BG{i:02d}" for i in range(1, 15)]
+    samples = [f"S{i:02d}" for i in range(1, 16)] + ["S01_REP"]
+
+    mat = pd.DataFrame(rng.normal(6.0, 0.6, size=(len(sig_genes) + len(bg_genes), len(samples))), index=sig_genes + bg_genes, columns=samples)
+    mat.insert(0, "gene", mat.index)
+    mat_csv = tmp_path / "m.csv"
+    mat.to_csv(mat_csv, index=False)
+    sig_json = tmp_path / "s.json"
+    sig_json.write_text(json.dumps({"genes": sig_genes}), encoding="utf-8")
+
+    # A) 患者 P01 两条同病程记录结局值冲突（0 vs 1）-> 返回 20
+    rows_conflict = [
+        {"sample_id": f"S{i:02d}", "patient_id": f"P{i:02d}", "stage": "primary", "event": i % 2}
+        for i in range(1, 16)
+    ]
+    rows_conflict.append({"sample_id": "S01_REP", "patient_id": "P01", "stage": "primary", "event": 0})  # P01 原为 1，此处为 0
+    meta_conflict = tmp_path / "meta_conflict.csv"
+    pd.DataFrame(rows_conflict).to_csv(meta_conflict, index=False)
+
+    p_conf = _run_cli(
+        "validation.py",
+        [
+            "run",
+            "--matrix",
+            str(mat_csv),
+            "--metadata",
+            str(meta_conflict),
+            "--signature",
+            str(sig_json),
+            "--output-dir",
+            str(tmp_path / "out_conflict"),
+            "--endpoint-type",
+            "binary",
+            "--endpoint-name",
+            "relapse",
+            "--event-col",
+            "event",
+            "--json",
+        ],
+    )
+    assert p_conf.returncode == 20
+    payload = json.loads(p_conf.stdout)
+    assert payload["error_code"] == "CONFLICTING_PATIENT_OUTCOME"
+
+    # B) 患者 P01 首行缺失、次行唯一非空为 1 -> 正常回填并通过
+    rows_fill = [
+        {"sample_id": f"S{i:02d}", "patient_id": f"P{i:02d}", "stage": "primary", "event": ("" if i == 1 else i % 2)}
+        for i in range(1, 16)
+    ]
+    rows_fill.append({"sample_id": "S01_REP", "patient_id": "P01", "stage": "primary", "event": 1})
+    meta_fill = tmp_path / "meta_fill.csv"
+    pd.DataFrame(rows_fill).to_csv(meta_fill, index=False)
+
+    out_fill = tmp_path / "out_fill"
+    p_fill = _run_cli(
+        "validation.py",
+        [
+            "run",
+            "--matrix",
+            str(mat_csv),
+            "--metadata",
+            str(meta_fill),
+            "--signature",
+            str(sig_json),
+            "--output-dir",
+            str(out_fill),
+            "--endpoint-type",
+            "binary",
+            "--endpoint-name",
+            "relapse",
+            "--event-col",
+            "event",
+            "--json",
+        ],
+    )
+    assert p_fill.returncode == 0, f"{p_fill.stdout}\n{p_fill.stderr}"
+    scores = pd.read_csv(out_fill / "tables/patient_scores.csv")
+    p01_val = scores.loc[scores["patient_id"] == "P01", "event"].iloc[0]
+    assert int(float(p01_val)) == 1
+

@@ -31,6 +31,9 @@ from pathlib import Path
 from typing import Any
 
 import anndata as ad
+import matplotlib
+
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import networkx as nx
 import numpy as np
@@ -211,9 +214,10 @@ def _read_table(path: Path, label: str) -> pd.DataFrame:
             return pd.read_excel(path)
         sep = "\t" if ext in {".tsv", ".tab"} else None
         if sep is None:
-            first_line = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()[:1]
-            sep = "\t" if (first_line and first_line[0].count("\t") > first_line[0].count(",")) else ","
-        return pd.read_csv(path, sep=sep)
+            with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+                first_line = fh.readline()
+            sep = "\t" if first_line.count("\t") > first_line.count(",") else ","
+        return pd.read_csv(path, sep=sep, encoding="utf-8-sig")
     except Exception as exc:
         raise SingleCellError(
             exit_code=EXIT_DATA,
@@ -226,17 +230,16 @@ def _read_table(path: Path, label: str) -> pd.DataFrame:
 
 def _write_json(path: Path, obj: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        redact_text(json.dumps(redact_obj(obj), ensure_ascii=False, indent=2)) + "\n",
-        encoding="utf-8",
-    )
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(redact_text(json.dumps(redact_obj(obj), ensure_ascii=False, indent=2)) + "\n")
 
 
 def _write_csv(path: Path, df: pd.DataFrame) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     buf = io.StringIO()
-    df.to_csv(buf, index=False)
-    path.write_text(redact_text(buf.getvalue()), encoding="utf-8")
+    df.to_csv(buf, index=False, lineterminator="\n")
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(redact_text(buf.getvalue()))
 
 
 # ---------------------------------------------------------------------------
@@ -420,7 +423,7 @@ def _load_inputs_with_dedup(
                     suggestion="请核对 `matrix_path` 是否拼写正确（支持绝对路径或相对清单目录的路径）。",
                     details={"matrix_id": mid, "matrix_path": str(norm_mp)},
                 )
-            norm_key = str(norm_mp)
+            norm_key = os.path.normcase(str(norm_mp))
             if norm_key in seen_paths:
                 dedup_by_path += 1
                 continue
@@ -431,7 +434,7 @@ def _load_inputs_with_dedup(
 
             seen_paths.add(norm_key)
             seen_hashes.add(content_hash)
-            input_hashes.append({"path": norm_key, "sha256": content_hash})
+            input_hashes.append({"path": str(norm_mp), "sha256": content_hash})
             unique_units.append(
                 {
                     "matrix_id": mid,
@@ -528,9 +531,13 @@ def _load_inputs_with_dedup(
 # ---------------------------------------------------------------------------
 
 
-def _sparse_qc_filter(adata: ad.AnnData) -> tuple[ad.AnnData, dict[str, Any]]:
+def _sparse_qc_filter(
+    adata: ad.AnnData, warnings_list: list[str]
+) -> tuple[ad.AnnData, dict[str, Any]]:
     """按样本/矩阵执行稀疏自适应 MAD 质控，保留原始计数至 layers['counts']。"""
     x_csr = sparse.csr_matrix(adata.X, dtype=np.float32)
+    # 清理 CSR 显式存储的 0.0，防止虚增每细胞检出基因数
+    x_csr.eliminate_zeros()
     # 原始整数计数保留在 layers['counts']
     adata.layers["counts"] = x_csr.copy()
 
@@ -576,9 +583,15 @@ def _sparse_qc_filter(adata: ad.AnnData) -> tuple[ad.AnnData, dict[str, Any]]:
             ng_lower = min_genes_floor
 
         local_keep = (c_tot >= min_counts_floor) & (c_ng >= ng_lower) & (c_mt <= mt_upper)
-        # 安全保护：若严格 MAD 筛掉超过 50% 细胞，退回温和硬阈值避免小测试集被滤空
+        # 安全保护：若严格 MAD 筛掉超过 50% 细胞，退回温和硬阈值避免小测试集被滤空，并显式记入 warnings
         if local_keep.mean() < 0.5:
-            local_keep = (c_tot >= max(5, min_counts_floor // 2)) & (c_ng >= max(3, min_genes_floor // 2)) & (c_mt <= 25.0)
+            relaxed_counts = max(5, min_counts_floor // 2)
+            relaxed_genes = max(3, min_genes_floor // 2)
+            local_keep = (c_tot >= relaxed_counts) & (c_ng >= relaxed_genes) & (c_mt <= 25.0)
+            warnings_list.append(
+                f"质控阈值放宽提醒：样本 `{mid}` 按严格自适应 MAD 过滤后保留率低于 50%，"
+                f"已自动放宽为温和硬阈值（总计数 >= {relaxed_counts}、检出基因 >= {relaxed_genes}、线粒体比例 <= 25%）。"
+            )
         keep_mask[idx] = local_keep
 
     n_cells_after = int(keep_mask.sum())
@@ -617,9 +630,8 @@ def _sparse_normalize_log1p(adata: ad.AnnData, target_sum: float = 1e4) -> None:
 
 
 def _sparse_pca(x_csr: sparse.csr_matrix, n_components: int, seed: int) -> np.ndarray:
-    """隐式中心化稀疏 SVD（零稠密主矩阵分配），支持 >10 万细胞。"""
+    """隐式中心化稀疏 SVD（零稠密主矩阵分配），支持 >10 万细胞并安全兼容极小基因数。"""
     n_obs, n_vars = x_csr.shape
-    k = max(2, min(n_components, n_obs - 2, n_vars - 1))
 
     # 大基因数时先按稀疏方差选高变基因子集（保留全部表达信号的同时大幅降低内存与计算量）
     if n_vars > 2000:
@@ -634,7 +646,19 @@ def _sparse_pca(x_csr: sparse.csr_matrix, n_components: int, seed: int) -> np.nd
         x_sub = x_csr
 
     n_o, n_v = x_sub.shape
-    k = max(2, min(k, n_o - 2, n_v - 1))
+    min_dim = min(n_o, n_v)
+    if min_dim <= 2:
+        # 极小维度（<=2 列或 <=2 行）时直接构造最多 2 列低成本数组，避免 svds 要求 1 <= k < min(M, N) 报错
+        if min_dim == 0:
+            return np.zeros((n_o, 1), dtype=np.float32)
+        coo = x_sub.tocoo()
+        dense_tiny = np.zeros((n_o, n_v), dtype=np.float64)
+        dense_tiny[coo.row, coo.col] = coo.data
+        centered = dense_tiny - dense_tiny.mean(axis=0, keepdims=True)
+        u, s, _ = np.linalg.svd(centered, full_matrices=False)
+        return (u * s).astype(np.float32)
+
+    k = max(1, min(n_components, n_o - 2, n_v - 1))
     col_mean = np.asarray(x_sub.mean(axis=0), dtype=np.float64).ravel()
     x_t = x_sub.T.tocsr()
 
@@ -837,6 +861,25 @@ def _sparse_cluster_stats(
     return mean_in, mean_out, var_in, var_out, pct_in, pct_out
 
 
+def _bh_adjust_with_total_tests(pvals: list[float], m_total: int) -> np.ndarray:
+    """按全基因组检验总数 m_total 执行严格 BH-FDR 校正，杜绝初筛 Top-K 后分母缩水。"""
+    n_sel = len(pvals)
+    if n_sel == 0:
+        return np.array([], dtype=np.float64)
+    m = max(int(m_total), n_sel)
+    p_arr = np.clip(np.asarray(pvals, dtype=np.float64), 0.0, 1.0)
+    order = np.argsort(p_arr, kind="mergesort")
+    p_sorted = p_arr[order]
+    ranks = np.arange(1, n_sel + 1, dtype=np.float64)
+    raw_q = p_sorted * (float(m) / ranks)
+    # 从后向前取累计最小保证单调性，再裁剪至 [0, 1]
+    q_sorted = np.minimum.accumulate(raw_q[::-1])[::-1]
+    q_sorted = np.clip(q_sorted, 0.0, 1.0)
+    out = np.empty(n_sel, dtype=np.float64)
+    out[order] = q_sorted
+    return out
+
+
 def _annotate_and_find_markers(
     adata: ad.AnnData,
     markers_dict: dict[str, list[str]],
@@ -907,7 +950,8 @@ def _annotate_and_find_markers(
                 pval = 1.0
             pvals.append(pval)
 
-        padjs = multipletests(pvals, method="fdr_bh")[1] if pvals else np.array([])
+        # 严格以全基因组检验基数 m_total = len(genes) 做 BH-FDR，杜绝先挑 Top 25 导致的分母缩水失真
+        padjs = _bh_adjust_with_total_tests(pvals, m_total=len(genes))
         for local_j, g_idx in enumerate(top_indices):
             marker_rows.append(
                 {
@@ -1124,8 +1168,9 @@ def _run_offline_enrichment(
     de_df: pd.DataFrame,
     gmt_path: Path,
     seed: int,
+    warnings_list: list[str] | None = None,
 ) -> pd.DataFrame:
-    """严格离线通路富集（优先 gseapy.prerank，回退 gseapy.enrich / 超几何检验，绝不联网）。"""
+    """严格离线通路富集（优先 gseapy.prerank，回退纯离线超几何检验并显式记入 warnings，绝不联网）。"""
     gene_sets = _parse_gmt(gmt_path)
     all_genes = de_df["gene"].astype(str).tolist()
     all_genes_upper = {g.upper(): g for g in all_genes}
@@ -1143,6 +1188,7 @@ def _run_offline_enrichment(
         )
 
     # 1) 优先尝试 gseapy.prerank（纯本地离线）
+    fallback_reason = ""
     try:
         import gseapy as gp
 
@@ -1188,10 +1234,15 @@ def _run_offline_enrichment(
                     }
                 )
             return pd.DataFrame(out_rows).sort_values("padj", ascending=True, na_position="last").reset_index(drop=True)
-    except Exception:
-        pass
+        fallback_reason = "gseapy.prerank 未返回有效通路条目"
+    except Exception as exc:
+        fallback_reason = f"gseapy.prerank 运行异常（{type(exc).__name__}: {exc}）"
 
-    # 2) 纯离线超几何 ORA 兜底
+    # 2) 纯离线超几何 ORA 兜底，并显式写入 warnings
+    if warnings_list is not None:
+        warnings_list.append(
+            f"通路富集回退提醒：{fallback_reason}，已自动回退为纯离线超几何检验（offline_ora_hypergeom）完成通路富集。"
+        )
     sig_mask = (de_df["padj"].fillna(1.0) < 0.1) & (de_df["log2FoldChange"].fillna(0.0).abs() > 0.5)
     sig_genes = set(de_df.loc[sig_mask, "gene"].astype(str).tolist())
     if len(sig_genes) < 3:
@@ -1241,8 +1292,9 @@ def _run_pseudobulk_de(
     seed: int,
     tables_dir: Path,
     figures_dir: Path,
+    warnings_list: list[str],
 ) -> tuple[dict[str, Any], list[str], list[dict[str, str]]]:
-    """目标亚群内按患者聚合原始整数计数，自动分流 PyDESeq2 或 exploratory_only。"""
+    """目标亚群内按 (patient_id, group) 聚合原始整数计数，保护配对设计并自动分流 PyDESeq2 / 探索模式。"""
     generated_tables: list[str] = []
     generated_figures: list[dict[str, str]] = []
 
@@ -1263,6 +1315,8 @@ def _run_pseudobulk_de(
                 "reason": "未指定组间比较分组列（`--group-col`），仅完成图谱聚类、注释与特征基因提取。",
                 "n_control_patients": 0,
                 "n_case_patients": 0,
+                "n_pseudobulk_samples": 0,
+                "n_paired_patients": 0,
                 "batch_confounded": False,
                 "paired_design_used": False,
             },
@@ -1284,6 +1338,8 @@ def _run_pseudobulk_de(
                 "reason": f"目标亚群内分组列 `{group_col}` 有效组别少于 2 组，已自动转为探索模式，不输出组间 P 值。",
                 "n_control_patients": 0,
                 "n_case_patients": 0,
+                "n_pseudobulk_samples": 0,
+                "n_paired_patients": 0,
                 "batch_confounded": False,
                 "paired_design_used": False,
             },
@@ -1296,49 +1352,65 @@ def _run_pseudobulk_de(
     patients_arr = sub.obs[patient_col].astype(str).values
     groups_arr = sub.obs[group_col].astype(str).values
 
-    # 逐患者聚合原始整数计数（仅保留细胞数 >= min_cells_per_patient 且属于对比两组的患者）
+    # 关键防错：按 (patient_id, group) 聚合原始整数计数，严禁把同一患者跨组的配对细胞静默混并
     pb_rows: list[np.ndarray] = []
     pb_meta_rows: list[dict[str, Any]] = []
     patients_below_min = 0
+    multi_batch_in_same_group_patients: list[str] = []
 
     for pid in sorted(pd.unique(patients_arr).tolist()):
         p_mask = patients_arr == pid
-        n_cells = int(p_mask.sum())
-        if n_cells < min_cells_per_patient:
-            patients_below_min += 1
-            continue
-        p_groups = pd.unique(groups_arr[p_mask]).tolist()
-        g_val = p_groups[0] if len(p_groups) == 1 else pd.Series(groups_arr[p_mask]).mode().iloc[0]
-        if g_val not in {ctrl, case}:
-            continue
-        summed = np.rint(np.asarray(counts_csr[p_mask].sum(axis=0)).ravel()).astype(np.int64)
-        summed = np.maximum(summed, 0)
-        pb_rows.append(summed)
-        m_row: dict[str, Any] = {
-            "patient_id": pid,
-            "n_cells": n_cells,
-            group_col: g_val,
-        }
-        if batch_col and batch_col in sub.obs.columns:
-            m_row[batch_col] = str(sub.obs.loc[p_mask, batch_col].astype(str).mode().iloc[0])
-        if pair_col and pair_col in sub.obs.columns:
-            m_row[pair_col] = str(sub.obs.loc[p_mask, pair_col].astype(str).mode().iloc[0])
-        pb_meta_rows.append(m_row)
+        for g_val in (ctrl, case):
+            pg_mask = p_mask & (groups_arr == g_val)
+            n_cells = int(pg_mask.sum())
+            if n_cells == 0:
+                continue
+            if n_cells < min_cells_per_patient:
+                patients_below_min += 1
+                continue
+            summed = np.rint(np.asarray(counts_csr[pg_mask].sum(axis=0)).ravel()).astype(np.int64)
+            summed = np.maximum(summed, 0)
+            pb_sample_id = f"{pid}__{g_val}"
+            pb_rows.append(summed)
+            m_row: dict[str, Any] = {
+                "pb_sample_id": pb_sample_id,
+                "patient_id": pid,
+                "n_cells": n_cells,
+                group_col: g_val,
+            }
+            if batch_col and batch_col in sub.obs.columns:
+                b_series = sub.obs.loc[pg_mask, batch_col].astype(str).str.strip()
+                valid_b = sorted({b for b in b_series.tolist() if b and b.lower() not in {"na", "nan", "none"}})
+                if len(valid_b) > 1:
+                    multi_batch_in_same_group_patients.append(f"{pid}({g_val}: {'/'.join(valid_b)})")
+                m_row[batch_col] = str(b_series.mode().iloc[0])
+                m_row["multi_batch_within_group"] = len(valid_b) > 1
+            if pair_col and pair_col in sub.obs.columns:
+                m_row[pair_col] = str(sub.obs.loc[pg_mask, pair_col].astype(str).mode().iloc[0])
+            pb_meta_rows.append(m_row)
+
+    if multi_batch_in_same_group_patients:
+        warnings_list.append(
+            "同患者同组跨多批次提醒：以下患者在同一分组内跨越多个测序批次（已标注主批次并聚合）："
+            + "、".join(multi_batch_in_same_group_patients[:10])
+        )
 
     pb_meta = pd.DataFrame(pb_meta_rows)
     if pb_meta.empty:
         raise SingleCellError(
             exit_code=EXIT_DATA,
             error_code="NO_PATIENTS_FOR_PSEUDOBULK",
-            reason=f"目标亚群 `{target_celltype}` 中没有任何患者达到最少细胞数门槛（{min_cells_per_patient} 个细胞）。",
+            reason=f"目标亚群 `{target_celltype}` 中没有任何患者-分组组合达到最少细胞数门槛（{min_cells_per_patient} 个细胞）。",
             suggestion="请适当调低 `--min-cells-per-patient` 或检查目标亚群注释是否准确。",
         )
 
-    pb_counts = pd.DataFrame(pb_rows, index=pb_meta["patient_id"].values, columns=genes)
-    pb_meta = pb_meta.set_index("patient_id")
+    pb_counts = pd.DataFrame(pb_rows, index=pb_meta["pb_sample_id"].values, columns=genes)
+    pb_meta = pb_meta.set_index("pb_sample_id")
 
-    n_ctrl = int((pb_meta[group_col] == ctrl).sum())
-    n_case = int((pb_meta[group_col] == case).sum())
+    # 分别统计对照组与病例组的独立患者数，并识别同一患者跨两组配对设计
+    n_ctrl = int(pb_meta.loc[pb_meta[group_col] == ctrl, "patient_id"].nunique())
+    n_case = int(pb_meta.loc[pb_meta[group_col] == case, "patient_id"].nunique())
+    n_paired_patients = int((pb_meta.groupby("patient_id")[group_col].nunique() >= 2).sum())
     batch_confounded = _is_batch_completely_confounded(pb_meta, group_col, batch_col)
 
     # 判断是否需要自动降级为 exploratory_only
@@ -1388,6 +1460,8 @@ def _run_pseudobulk_de(
                 "reason": "；".join(degrade_reasons) + "。已自动切换为探索描述模式，仅输出表达趋势与图谱，不输出组间 P 值或 FDR。",
                 "n_control_patients": n_ctrl,
                 "n_case_patients": n_case,
+                "n_pseudobulk_samples": int(len(pb_meta)),
+                "n_paired_patients": n_paired_patients,
                 "patients_below_min_cells": patients_below_min,
                 "batch_confounded": batch_confounded,
                 "paired_design_used": False,
@@ -1413,14 +1487,22 @@ def _run_pseudobulk_de(
 
     paired_used = False
     design_formula = "~ _bds_group"
+    effective_pair_col: str | None = None
     if pair_col and pair_col in pb_meta.columns:
-        pair_vals = pb_meta[pair_col].astype(str).str.strip()
+        effective_pair_col = pair_col
+    elif n_paired_patients >= 2:
+        # 同一患者同时存在 control 与 case 样本（如癌/癌旁配对）时自动以 patient_id 作为配对因子
+        effective_pair_col = "patient_id"
+
+    if effective_pair_col is not None:
+        pair_vals = pb_meta[effective_pair_col].astype(str).str.strip()
         valid_pairs = pair_vals[~pair_vals.str.lower().isin({"", "na", "nan", "none"})]
         if len(valid_pairs) == len(pb_meta):
-            pair_group_counts = pb_meta.groupby(pair_col)[group_col].nunique()
+            pair_group_counts = pb_meta.groupby(effective_pair_col)[group_col].nunique()
             n_complete_pairs = int((pair_group_counts >= 2).sum())
-            if n_complete_pairs >= 2 and pb_meta[pair_col].nunique() <= len(pb_meta) - 2:
-                design_meta["_bds_pair"] = pb_meta[pair_col].astype(str)
+            n_unique_pairs = int(pb_meta[effective_pair_col].nunique())
+            if n_complete_pairs >= 2 and (len(pb_meta) - n_unique_pairs - 1) >= 2:
+                design_meta["_bds_pair"] = pb_meta[effective_pair_col].astype(str)
                 design_formula = "~ _bds_pair + _bds_group"
                 paired_used = True
 
@@ -1477,7 +1559,7 @@ def _run_pseudobulk_de(
 
     pw_summary: dict[str, Any] | None = None
     if gmt_path is not None:
-        pw_df = _run_offline_enrichment(res_df, gmt_path, seed=seed)
+        pw_df = _run_offline_enrichment(res_df, gmt_path, seed=seed, warnings_list=warnings_list)
         pw_csv = tables_dir / "pathway_enrichment.csv"
         _write_csv(pw_csv, pw_df)
         generated_tables.append("tables/pathway_enrichment.csv")
@@ -1496,6 +1578,8 @@ def _run_pseudobulk_de(
         "paired_design_used": paired_used,
         "n_control_patients": n_ctrl,
         "n_case_patients": n_case,
+        "n_pseudobulk_samples": int(len(pb_meta)),
+        "n_paired_patients": n_paired_patients,
         "patients_below_min_cells": patients_below_min,
         "batch_confounded": False,
         "n_genes_tested": int(len(res_df)),
@@ -1779,8 +1863,10 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
     )
     input_hashes.append({"path": str(meta_path), "sha256": _sha256_file(meta_path)})
 
+    warnings_list: list[str] = []
+
     # 2. 稀疏自适应质控
-    adata, qc_stats = _sparse_qc_filter(adata)
+    adata, qc_stats = _sparse_qc_filter(adata, warnings_list)
 
     # 3. 稀疏归一化、PCA、纯 BSD 聚类
     _sparse_normalize_log1p(adata)
@@ -1861,6 +1947,7 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         seed=int(args.seed),
         tables_dir=tables_dir,
         figures_dir=figures_dir,
+        warnings_list=warnings_list,
     )
     all_tables.extend(pb_tables)
     all_figures.extend(pb_figures)
@@ -1951,6 +2038,7 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         "params": params_dict,
         "parameters": params_dict,
         "input_files": input_hashes,
+        "warnings": warnings_list,
         "attrition": attrition_dict,
         "cluster_annotations": {
             "auto": auto_annotations,
@@ -1968,6 +2056,7 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         "schema_version": "1.0",
         "tool": "singlecell.py",
         "dedup_and_attrition": attrition_dict,
+        "warnings": warnings_list,
         "cluster_method": cluster_method_used,
         "n_clusters": n_clusters,
         "cell_type_counts": celltype_counts,

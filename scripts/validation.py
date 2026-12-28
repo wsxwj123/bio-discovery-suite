@@ -32,6 +32,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import matplotlib
+
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -68,10 +71,16 @@ MISSING_TOKENS: frozenset[str] = frozenset(
     {"", "na", "n/a", "nan", "none", "null", "unknown", "missing", "not reported", "--", "-"}
 )
 
-GDC_STAT_PREFIX = "N_"
+HTSEQ_STAT_PREFIX = "__"
 GDC_STAT_ROWS: frozenset[str] = frozenset(
     {"N_unmapped", "N_multimapping", "N_noFeature", "N_ambiguous"}
 )
+
+
+def _is_stat_summary_row(series: pd.Series) -> pd.Series:
+    """精确识别 GDC 4 项统计杂行与 HTSeq `__*` 汇总行，绝不误杀 `N_` 开头合法基因。"""
+    s = series.astype(str).str.strip()
+    return s.isin(GDC_STAT_ROWS) | s.str.startswith(HTSEQ_STAT_PREFIX)
 
 ENSEMBL_VERSION_RE = re.compile(r"^(ENS[A-Z]*\d+)\.\d+$", re.IGNORECASE)
 
@@ -203,17 +212,16 @@ def _sha256_path(path: Path) -> str:
 
 def _write_json(path: Path, obj: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        redact_text(json.dumps(redact_obj(obj), ensure_ascii=False, indent=2)) + "\n",
-        encoding="utf-8",
-    )
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(redact_text(json.dumps(redact_obj(obj), ensure_ascii=False, indent=2)) + "\n")
 
 
 def _write_csv(path: Path, df: pd.DataFrame) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     buf = io.StringIO()
-    df.to_csv(buf, index=False)
-    path.write_text(redact_text(buf.getvalue()), encoding="utf-8")
+    df.to_csv(buf, index=False, lineterminator="\n")
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(redact_text(buf.getvalue()))
 
 
 def _clean_str(val: Any) -> str:
@@ -263,9 +271,10 @@ def _read_metadata(path: Path) -> pd.DataFrame:
             return pd.read_excel(path)
         sep = "\t" if ext in {".tsv", ".tab"} else None
         if sep is None:
-            first = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()[:1]
-            sep = "\t" if (first and first[0].count("\t") > first[0].count(",")) else ","
-        return pd.read_csv(path, sep=sep)
+            with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+                first_line = fh.readline()
+            sep = "\t" if first_line.count("\t") > first_line.count(",") else ","
+        return pd.read_csv(path, sep=sep, encoding="utf-8-sig")
     except Exception as exc:
         raise ValidationError(
             exit_code=EXIT_DATA,
@@ -309,7 +318,7 @@ def _load_signature_genes(sig_path: Path) -> list[str]:
                     genes.append(g)
         elif ext in {".csv", ".tsv", ".tab"}:
             sep = "\t" if ext in {".tsv", ".tab"} else ","
-            df = pd.read_csv(sig_path, sep=sep)
+            df = pd.read_csv(sig_path, sep=sep, encoding="utf-8-sig")
             if "selected" in df.columns:
                 sel = df["selected"].astype(str).str.lower().isin({"true", "1", "yes"})
                 if sel.any():
@@ -369,7 +378,7 @@ def _parse_single_gdc_star_file(tsv_path: Path, norm_col: str) -> tuple[pd.Serie
             suggestion="请通过 `--norm-col` 指定真实存在的表达列（如 `tpm_unstranded` 或 `fpkm_unstranded`）。",
         )
     id_col = "gene_id" if "gene_id" in df.columns else df.columns[0]
-    mask_stat = df[id_col].astype(str).str.startswith(GDC_STAT_PREFIX) | df[id_col].isin(GDC_STAT_ROWS)
+    mask_stat = _is_stat_summary_row(df[id_col])
     skipped = int(mask_stat.sum())
     df_g = df.loc[~mask_stat].copy()
 
@@ -460,9 +469,9 @@ def _load_bulk_matrix(
                 with opener(matrix_path, "rt", encoding="utf-8-sig", errors="replace") as fh:
                     first = next((ln for ln in fh if ln.strip() and not ln.startswith("#")), "")
                 sep = "\t" if first.count("\t") > first.count(",") else ","
-            df = pd.read_csv(matrix_path, sep=sep, comment="#")
+            df = pd.read_csv(matrix_path, sep=sep, comment="#", encoding="utf-8-sig")
             gene_col = df.columns[0]
-            df = df.loc[~df[gene_col].astype(str).str.startswith(GDC_STAT_PREFIX)].copy()
+            df = df.loc[~_is_stat_summary_row(df[gene_col])].copy()
             mat = df.set_index(gene_col)
     except Exception as exc:
         raise ValidationError(
@@ -505,7 +514,7 @@ def _apply_gene_map_and_normalize_index(
                 suggestion="请检查 `--gene-map` 路径是否正确后重试。",
             )
         sep = "\t" if gene_map_path.suffix.lower() in {".tsv", ".tab"} else ","
-        gm_df = pd.read_csv(gene_map_path, sep=sep)
+        gm_df = pd.read_csv(gene_map_path, sep=sep, encoding="utf-8-sig")
         if gm_df.shape[1] < 2:
             raise ValidationError(
                 exit_code=EXIT_DATA,
@@ -513,12 +522,17 @@ def _apply_gene_map_and_normalize_index(
                 reason=f"基因映射表 {gene_map_path.name} 至少需要两列（原探针/Ensembl ID 与标准基因名）。",
                 suggestion="请确认 `--gene-map` 包含源 ID 列与目标基因符号列后重试。",
             )
-        src_col = next((c for c in ("probe", "probe_id", "ensembl", "ensembl_id", "source", "from", "id") if c.lower() in {x.lower() for x in gm_df.columns}), gm_df.columns[0])
-        dst_col = next((c for c in ("symbol", "gene_symbol", "gene", "hgnc_symbol", "target", "to") if c.lower() in {x.lower() for x in gm_df.columns} and c != src_col), gm_df.columns[1])
-        # 还原真实列名大小写
         col_lookup = {c.lower(): c for c in gm_df.columns}
-        src_col = col_lookup.get(src_col.lower(), gm_df.columns[0])
-        dst_col = col_lookup.get(dst_col.lower(), gm_df.columns[1])
+        src_col = next(
+            (col_lookup[c] for c in ("probe", "probe_id", "ensembl", "ensembl_id", "source", "from", "id") if c in col_lookup),
+            gm_df.columns[0],
+        )
+        remaining_cols = [c for c in gm_df.columns if c != src_col]
+        rem_lookup = {c.lower(): c for c in remaining_cols}
+        dst_col = next(
+            (rem_lookup[c] for c in ("symbol", "gene_symbol", "gene", "hgnc_symbol", "target", "to") if c in rem_lookup),
+            remaining_cols[0],
+        )
 
         lookup: dict[str, str] = {}
         for _, row in gm_df.iterrows():
@@ -676,6 +690,25 @@ def _parse_binary_series(series: pd.Series, col_name: str, *, allow_missing: boo
     return pd.Series(out, index=series.index, dtype=float)
 
 
+def _canonicalize_outcome_value(raw: Any) -> str:
+    """将临床结局值归一化为可比对键（处理 '1' vs '1.0'、'Yes' vs 'yes' 避免误判冲突）。"""
+    cleaned = _clean_str(raw)
+    if not cleaned:
+        return ""
+    low = cleaned.lower()
+    if low in POSITIVE_TOKENS:
+        return "1"
+    if low in NEGATIVE_TOKENS:
+        return "0"
+    try:
+        num = float(cleaned)
+        if math.isfinite(num):
+            return f"num:{num:.6g}"
+    except ValueError:
+        pass
+    return f"str:{low}"
+
+
 def _align_patients_and_filter(
     mat: pd.DataFrame,
     meta_df: pd.DataFrame,
@@ -685,6 +718,7 @@ def _align_patients_and_filter(
     stage_col: str | None,
     baseline_stage: str | None,
     exclude_baseline_event_col: str | None,
+    outcome_cols: list[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
     """样本对齐、防同患者多病程混并、初诊已发生事件剔除与患者级折叠。"""
     df = meta_df.copy()
@@ -767,7 +801,14 @@ def _align_patients_and_filter(
                 suggestion="请检查 `--exclude-baseline-event-col` 列编码是否准确。",
             )
 
-    # 按独立患者折叠（同病程多技术重复取表达均值；单样本患者直接映射）
+    # 按独立患者折叠（同病程多技术重复取表达均值；严格核查临床结局列是否存在非空冲突，首行空则回填唯一非空值）
+    resolved_outcome_cols: list[str] = []
+    for oc in outcome_cols or []:
+        if oc:
+            real_oc = _detect_col(df, oc, (oc,))
+            if real_oc and real_oc not in resolved_outcome_cols:
+                resolved_outcome_cols.append(real_oc)
+
     patient_expr_map: dict[str, pd.Series] = {}
     patient_meta_rows: list[dict[str, Any]] = []
     n_duplicate_tech_samples = 0
@@ -779,7 +820,44 @@ def _align_patients_and_filter(
             patient_expr_map[str(pid)] = mat[sids].mean(axis=1)
         else:
             patient_expr_map[str(pid)] = mat[sids[0]]
+
         row_dict = grp.iloc[0].to_dict()
+        if len(grp) > 1:
+            # 复核关键临床结局列在同患者多条重复行之间是否完全一致
+            for col in resolved_outcome_cols:
+                non_empty_pairs = [
+                    (raw_val, _canonicalize_outcome_value(raw_val))
+                    for raw_val in grp[col].tolist()
+                    if _clean_str(raw_val)
+                ]
+                unique_keys = {k for _, k in non_empty_pairs}
+                if len(unique_keys) > 1:
+                    examples = sorted({str(v).strip() for v, _ in non_empty_pairs})[:4]
+                    raise ValidationError(
+                        exit_code=EXIT_DATA,
+                        error_code="CONFLICTING_PATIENT_OUTCOME",
+                        reason=(
+                            f"患者 `{pid}` 在同病程多条样本记录中，临床结局列 `{col}` 存在互相冲突的取值"
+                            f"（{', '.join(examples)}），严禁静默覆盖或猜测。"
+                        ),
+                        suggestion=(
+                            f"请核查临床元数据中患者 `{pid}` 的 `{col}` 记录并修正冲突，"
+                            "或先运行 `cohort.py template` 生成中文补表人工确认后重试。"
+                        ),
+                        details={"patient_id": str(pid), "column": col, "conflicting_values": examples},
+                    )
+                if len(unique_keys) == 1 and not _clean_str(row_dict.get(col)):
+                    # 首行为空但同患者另一条记录有唯一非空值，回填该唯一非空值
+                    row_dict[col] = non_empty_pairs[0][0]
+            # 对其余非结局列（如协变量）若首行为空也温和回填首个非空值
+            for col in grp.columns:
+                if col in resolved_outcome_cols or _clean_str(row_dict.get(col)):
+                    continue
+                for v in grp[col].tolist():
+                    if _clean_str(v):
+                        row_dict[col] = v
+                        break
+
         row_dict[patient_col] = str(pid)
         patient_meta_rows.append(row_dict)
 
@@ -936,6 +1014,23 @@ def _prepare_covariates(
     return cov_df[valid_cols], valid_cols
 
 
+def _apply_separate_bh_fdr(res_df: pd.DataFrame) -> pd.DataFrame:
+    """将单因素主模型族与多因素校正模型族分别独立做 BH-FDR，严禁把嵌套模型混入同一多重检验族。"""
+    out = res_df.copy()
+    uni_mask = out["model"].astype(str).str.startswith("univariate_")
+    mv_mask = out["model"].astype(str).str.startswith("multivariate_")
+    other_mask = ~(uni_mask | mv_mask)
+    for mask in (uni_mask, mv_mask, other_mask):
+        if mask.any():
+            pvals = pd.to_numeric(out.loc[mask, "p_value"], errors="coerce").values
+            valid = np.isfinite(pvals)
+            adj = np.full(len(pvals), np.nan, dtype=np.float64)
+            if valid.any():
+                adj[valid] = multipletests(pvals[valid], method="fdr_bh")[1]
+            out.loc[mask, "bh_fdr"] = adj
+    return out
+
+
 def _run_time_to_event(
     pt_df: pd.DataFrame,
     *,
@@ -945,7 +1040,8 @@ def _run_time_to_event(
     covariates: list[str],
     split_rule: str,
     figures_dir: Path,
-) -> tuple[pd.DataFrame, dict[str, Any], dict[str, str]]:
+    warnings_list: list[str],
+) -> tuple[pd.DataFrame, dict[str, Any], dict[str, str], dict[str, int]]:
     """时间-事件结局：允许 0 删失全事件队列，单因素 Cox + Schoenfeld PH + EPV>=10 多因素 + KM 图。"""
     t_col = _detect_col(pt_df, time_col, (time_col,))
     e_col = _detect_col(pt_df, event_col, (event_col,))
@@ -954,6 +1050,17 @@ def _run_time_to_event(
     work = pt_df.copy()
     work["_time"] = pd.to_numeric(work[t_col], errors="coerce")
     work["_event"] = _parse_binary_series(work[e_col], e_col, allow_missing=True)
+    non_positive_mask = work["_time"].notna() & (work["_time"] <= 0)
+    n_non_positive_time = int(non_positive_mask.sum())
+    missing_outcome_mask = (~non_positive_mask) & (
+        work["_time"].isna() | work["_event"].isna() | work["signature_score"].isna()
+    )
+    n_missing_outcome = int(missing_outcome_mask.sum())
+    if n_non_positive_time > 0:
+        warnings_list.append(
+            f"随访时间剔除提醒：共有 {n_non_positive_time} 例患者随访时间 <= 0（含 time == 0），"
+            "已按生存分析规范剔除，因此 `validation_results.csv` 建模人数少于 `patient_scores.csv` 评分人数。"
+        )
     work = work.loc[work["_time"].notna() & (work["_time"] > 0) & work["_event"].notna() & work["signature_score"].notna()].copy()
 
     n_valid = int(len(work))
@@ -1063,17 +1170,22 @@ def _run_time_to_event(
                 "已按统计学规范自动降级为单因素 Cox 模型。"
             )
 
-    res_df = pd.DataFrame(rows)
-    res_df["bh_fdr"] = multipletests(res_df["p_value"].values, method="fdr_bh")[1]
+    res_df = _apply_separate_bh_fdr(pd.DataFrame(rows))
 
     # 3) 预设分位 KM 曲线图
     fig_info = _plot_km_curve(work, res_df.iloc[0], endpoint_name, split_rule, figures_dir)
-    return res_df, mv_status, fig_info
+    outcome_attrition = {
+        "non_positive_time_dropped": n_non_positive_time,
+        "outcome_missing_dropped": n_missing_outcome,
+        "final_modeled_patients": n_valid,
+    }
+    return res_df, mv_status, fig_info, outcome_attrition
 
 
-def _fit_logistic_robust(y: np.ndarray, x_df: pd.DataFrame) -> tuple[float, float, float, float]:
-    """拟合连续逻辑回归并提取首特征（signature_score）的 OR、95% CI 与 P 值（含完全分离兜底）。"""
+def _fit_logistic_robust(y: np.ndarray, x_df: pd.DataFrame) -> tuple[float, float, float, float, bool]:
+    """拟合连续逻辑回归并提取首特征（signature_score）的 OR、95% CI、P 值及是否启用 L2 兜底。"""
     X = sm.add_constant(x_df, has_constant="add")
+    used_l2_fallback = False
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         try:
@@ -1087,6 +1199,7 @@ def _fit_logistic_robust(y: np.ndarray, x_df: pd.DataFrame) -> tuple[float, floa
             # 轻量 L2 惩罚极大似然兜底（防完全分离时系数发散）
             from scipy.optimize import minimize
 
+            used_l2_fallback = True
             x_mat = X.values.astype(np.float64)
             y_vec = y.astype(np.float64)
             lam = 0.05
@@ -1113,7 +1226,7 @@ def _fit_logistic_robust(y: np.ndarray, x_df: pd.DataFrame) -> tuple[float, floa
     or_val = float(math.exp(beta_clipped))
     ci_lo = float(math.exp(np.clip(beta_clipped - 1.96 * se, -25.0, 25.0)))
     ci_hi = float(math.exp(np.clip(beta_clipped + 1.96 * se, -25.0, 25.0)))
-    return or_val, ci_lo, ci_hi, pval
+    return or_val, ci_lo, ci_hi, pval, used_l2_fallback
 
 
 def _run_binary(
@@ -1123,13 +1236,15 @@ def _run_binary(
     event_col: str,
     covariates: list[str],
     figures_dir: Path,
-) -> tuple[pd.DataFrame, dict[str, Any], dict[str, str]]:
+    warnings_list: list[str],
+) -> tuple[pd.DataFrame, dict[str, Any], dict[str, str], dict[str, int]]:
     """二分类结局：逻辑回归（OR/95% CI/BH-FDR/ROC-AUC）+ 少数类 EPV>=10 降级，严禁运行 Cox。"""
     e_col = _detect_col(pt_df, event_col, (event_col,))
     assert e_col is not None
 
     work = pt_df.copy()
     work["_y"] = _parse_binary_series(work[e_col], e_col, allow_missing=True)
+    n_missing_outcome = int((work["_y"].isna() | work["signature_score"].isna()).sum())
     work = work.loc[work["_y"].notna() & work["signature_score"].notna()].copy()
 
     n_valid = int(len(work))
@@ -1146,7 +1261,12 @@ def _run_binary(
         )
 
     y_arr = work["_y"].values.astype(int)
-    or_u, lo_u, hi_u, p_u = _fit_logistic_robust(y_arr, work[["signature_score"]])
+    or_u, lo_u, hi_u, p_u, l2_uni = _fit_logistic_robust(y_arr, work[["signature_score"]])
+    if l2_uni:
+        warnings_list.append(
+            "逻辑回归稳健回退提醒：单因素逻辑回归检测到完全分离或海森矩阵奇异，"
+            "已自动改用轻量 L2 惩罚极大似然估计（lambda=0.05）以避免 OR 系数发散，解读宽置信区间时请保持谨慎。"
+        )
     auc_u = float(roc_auc_score(y_arr, work["signature_score"].values))
 
     rows: list[dict[str, Any]] = [
@@ -1186,9 +1306,14 @@ def _run_binary(
         mv_status["n_predictors"] = n_predictors
 
         if epv >= 10.0 and len(cov_cols) > 0:
-            or_m, lo_m, hi_m, p_m = _fit_logistic_robust(
+            or_m, lo_m, hi_m, p_m, l2_mv = _fit_logistic_robust(
                 mv_data["_y"].values.astype(int), mv_data[["signature_score", *cov_cols]]
             )
+            if l2_mv:
+                warnings_list.append(
+                    "逻辑回归稳健回退提醒：多因素逻辑回归检测到完全分离或海森矩阵奇异，"
+                    "已自动改用轻量 L2 惩罚极大似然估计（lambda=0.05）以避免 OR 系数发散。"
+                )
             rows.append(
                 {
                     "endpoint": endpoint_name,
@@ -1215,11 +1340,14 @@ def _run_binary(
                 f"EPV = {epv:.2f} < 10，已自动降级为单因素逻辑回归，避免模型过拟合。"
             )
 
-    res_df = pd.DataFrame(rows)
-    res_df["bh_fdr"] = multipletests(res_df["p_value"].values, method="fdr_bh")[1]
+    res_df = _apply_separate_bh_fdr(pd.DataFrame(rows))
 
     fig_info = _plot_binary_outcome(work, res_df.iloc[0], endpoint_name, figures_dir)
-    return res_df, mv_status, fig_info
+    outcome_attrition = {
+        "outcome_missing_dropped": n_missing_outcome,
+        "final_modeled_patients": n_valid,
+    }
+    return res_df, mv_status, fig_info, outcome_attrition
 
 
 def _run_continuous(
@@ -1229,13 +1357,14 @@ def _run_continuous(
     value_col: str,
     covariates: list[str],
     figures_dir: Path,
-) -> tuple[pd.DataFrame, dict[str, Any], dict[str, str]]:
+) -> tuple[pd.DataFrame, dict[str, Any], dict[str, str], dict[str, int]]:
     """连续临床严重度结局：Spearman 秩相关 + 线性回归 OLS（Beta/95% CI/BH-FDR）。"""
     v_col = _detect_col(pt_df, value_col, (value_col,))
     assert v_col is not None
 
     work = pt_df.copy()
     work["_val"] = pd.to_numeric(work[v_col], errors="coerce")
+    n_missing_outcome = int((work["_val"].isna() | work["signature_score"].isna()).sum())
     work = work.loc[work["_val"].notna() & work["signature_score"].notna()].copy()
 
     n_valid = int(len(work))
@@ -1317,11 +1446,14 @@ def _run_continuous(
                 "已自动降级为单因素线性回归以避免过拟合。"
             )
 
-    res_df = pd.DataFrame(rows)
-    res_df["bh_fdr"] = multipletests(res_df["p_value"].values, method="fdr_bh")[1]
+    res_df = _apply_separate_bh_fdr(pd.DataFrame(rows))
 
     fig_info = _plot_continuous_scatter(work, res_df.iloc[0], endpoint_name, figures_dir)
-    return res_df, mv_status, fig_info
+    outcome_attrition = {
+        "outcome_missing_dropped": n_missing_outcome,
+        "final_modeled_patients": n_valid,
+    }
+    return res_df, mv_status, fig_info, outcome_attrition
 
 
 # ---------------------------------------------------------------------------
@@ -1563,7 +1695,17 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         min_matched_genes=int(args.min_matched_genes),
     )
 
-    # 3. 患者对齐、防同患者多病程混并与初诊已发生事件剔除
+    # 3. 患者对齐、防同患者多病程混并、同患者结局冲突检查与初诊已发生事件剔除
+    outcome_check_cols = [
+        c
+        for c in (
+            args.time_col if args.endpoint_type == "time_to_event" else None,
+            args.event_col if args.endpoint_type in {"time_to_event", "binary"} else None,
+            args.value_col if args.endpoint_type == "continuous" else None,
+            args.exclude_baseline_event_col,
+        )
+        if c
+    ]
     pt_expr, pt_meta, attrition = _align_patients_and_filter(
         norm_mat,
         meta_df,
@@ -1572,6 +1714,7 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         stage_col=args.stage_col,
         baseline_stage=args.baseline_stage,
         exclude_baseline_event_col=args.exclude_baseline_event_col,
+        outcome_cols=outcome_check_cols,
     )
 
     # 4. 患者级连续评分
@@ -1591,7 +1734,7 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
     figures_dir.mkdir(parents=True, exist_ok=True)
 
     if args.endpoint_type == "time_to_event":
-        res_df, mv_status, fig_info = _run_time_to_event(
+        res_df, mv_status, fig_info, outcome_attrition = _run_time_to_event(
             pt_meta,
             endpoint_name=args.endpoint_name,
             time_col=args.time_col,
@@ -1599,23 +1742,26 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
             covariates=covariates,
             split_rule=args.split_rule,
             figures_dir=figures_dir,
+            warnings_list=warnings_list,
         )
     elif args.endpoint_type == "binary":
-        res_df, mv_status, fig_info = _run_binary(
+        res_df, mv_status, fig_info, outcome_attrition = _run_binary(
             pt_meta,
             endpoint_name=args.endpoint_name,
             event_col=args.event_col,
             covariates=covariates,
             figures_dir=figures_dir,
+            warnings_list=warnings_list,
         )
     else:
-        res_df, mv_status, fig_info = _run_continuous(
+        res_df, mv_status, fig_info, outcome_attrition = _run_continuous(
             pt_meta,
             endpoint_name=args.endpoint_name,
             value_col=args.value_col,
             covariates=covariates,
             figures_dir=figures_dir,
         )
+    attrition.update(outcome_attrition)
 
     # 6. 写出标准底表
     score_cols_out = [patient_col, "signature_score", "score_group"]
