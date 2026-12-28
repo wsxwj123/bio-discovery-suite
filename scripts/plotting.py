@@ -510,8 +510,58 @@ def _validate_summary_spec(spec_path: Path) -> dict[str, Any]:
                 exit_code=EXIT_DATA,
                 error_code="INVALID_SPEC_LIST",
                 reason=f"报告规范字段 `{field}` 必须是数组（列表）。",
-                suggestion=f"请在 `report_spec.json` 中将 `{field}` 写成字符串列表（阴性叫停时可为 `[]`）。",
+                suggestion=f"请在 `report_spec.json` 中将 `{field}` 写成列表（阴性叫停时可为 `[]`）。",
                 details={"field": field},
+            )
+
+    # 校验三类发现条目：支持纯字符串或带图绑定的字典 {"text": "...", "title"?: "...", "figure_id"?: "...", "figure_ids"?: [...]}
+    for field in ("confirmed_findings", "exploratory_clues", "negative_results"):
+        for idx, item in enumerate(spec[field], 1):
+            if isinstance(item, str):
+                continue
+            if isinstance(item, dict):
+                txt = item.get("text")
+                if not isinstance(txt, str) or not txt.strip():
+                    raise PlottingError(
+                        exit_code=EXIT_DATA,
+                        error_code="INVALID_FINDING_ITEM",
+                        reason=f"报告规范 `{field}` 第 {idx} 项为对象格式，但缺少非空 `text` 文本内容。",
+                        suggestion="请为每条结构化发现填写非空 `text`，或改写为纯字符串。",
+                        details={"field": field, "index": idx},
+                    )
+                if "title" in item and item["title"] is not None and not isinstance(item["title"], str):
+                    raise PlottingError(
+                        exit_code=EXIT_DATA,
+                        error_code="INVALID_FINDING_ITEM",
+                        reason=f"报告规范 `{field}` 第 {idx} 项的 `title` 字段须为字符串。",
+                        suggestion="请将 `title` 修改为简短中文标题字符串或移除该字段。",
+                        details={"field": field, "index": idx},
+                    )
+                if "figure_id" in item and item["figure_id"] is not None and not isinstance(item["figure_id"], str):
+                    raise PlottingError(
+                        exit_code=EXIT_DATA,
+                        error_code="INVALID_FINDING_ITEM",
+                        reason=f"报告规范 `{field}` 第 {idx} 项的 `figure_id` 须为字符串。",
+                        suggestion="请将 `figure_id` 设为对应图表 ID 字符串，或用 `figure_ids` 数组。",
+                        details={"field": field, "index": idx},
+                    )
+                if "figure_ids" in item and item["figure_ids"] is not None:
+                    fids = item["figure_ids"]
+                    if not isinstance(fids, list) or not all(isinstance(x, str) and x.strip() for x in fids):
+                        raise PlottingError(
+                            exit_code=EXIT_DATA,
+                            error_code="INVALID_FINDING_ITEM",
+                            reason=f"报告规范 `{field}` 第 {idx} 项的 `figure_ids` 须为非空字符串数组。",
+                            suggestion="请将 `figure_ids` 设为图表 ID 字符串列表，例如 `[\"km_OS\"]`。",
+                            details={"field": field, "index": idx},
+                        )
+                continue
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="INVALID_FINDING_ITEM",
+                reason=f"报告规范 `{field}` 第 {idx} 项格式非法，仅支持字符串或带 `text` 的对象。",
+                suggestion="请将该项改为字符串，或 `{ \"text\": \"...\", \"figure_ids\": [\"...\"] }` 对象。",
+                details={"field": field, "index": idx},
             )
 
     if len(spec["limitations_and_confounders"]) == 0:
@@ -529,6 +579,15 @@ def _validate_summary_spec(spec_path: Path) -> dict[str, Any]:
             reason="报告规范字段 `figure_notes` 必须是按图 ID 映射的字典对象。",
             suggestion="请在 `report_spec.json` 中将 `figure_notes` 设为 `{}` 或 `{\"图ID\": \"大白话读图说明\"}`。",
         )
+
+    if "figure_titles" in spec and spec["figure_titles"] is not None:
+        if not isinstance(spec["figure_titles"], dict):
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="INVALID_FIGURE_TITLES",
+                reason="报告规范字段 `figure_titles` 必须是按图 ID 映射的中文图名对象。",
+                suggestion="请将 `figure_titles` 设为 `{\"图ID\": \"中文图标题\"}` 或省略该字段。",
+            )
 
     return spec
 
@@ -713,36 +772,186 @@ def _preview_csv_table(path: Path, max_rows: int = 8) -> tuple[list[str], list[l
     return cols, rows
 
 
-def _build_five_sections(spec: dict[str, Any]) -> list[tuple[str, list[str]]]:
-    """按书面化中文五栏规范构造报告核心内容，支持 negative_stop 诚实叫停。"""
+def _normalize_finding_entries(
+    raw_items: list[Any],
+    *,
+    category: str,
+    category_label: str,
+) -> list[dict[str, Any]]:
+    """统一将纯字符串或结构化发现对象标准化为带可选图 ID 列表的条目。"""
+    normalized: list[dict[str, Any]] = []
+    for item in raw_items:
+        if isinstance(item, str):
+            text = item.strip()
+            if not text:
+                continue
+            normalized.append(
+                {
+                    "category": category,
+                    "category_label": category_label,
+                    "title": "",
+                    "text": text,
+                    "figure_ids": [],
+                }
+            )
+        elif isinstance(item, dict):
+            text = str(item.get("text") or "").strip()
+            if not text:
+                continue
+            title = str(item.get("title") or "").strip()
+            fids: list[str] = []
+            if isinstance(item.get("figure_id"), str) and item["figure_id"].strip():
+                fids.append(item["figure_id"].strip())
+            if isinstance(item.get("figure_ids"), list):
+                for x in item["figure_ids"]:
+                    xs = str(x).strip()
+                    if xs and xs not in fids:
+                        fids.append(xs)
+            normalized.append(
+                {
+                    "category": category,
+                    "category_label": category_label,
+                    "title": title,
+                    "text": text,
+                    "figure_ids": fids,
+                }
+            )
+    return normalized
+
+
+def _validate_finding_figure_refs(
+    spec: dict[str, Any],
+    validated_runs: list[dict[str, Any]],
+) -> None:
+    """前置核验核心发现绑定的 figure_id 均存在于上游归档图表中，防止文字指向空图。"""
+    known_ids: set[str] = set()
+    for r in validated_runs:
+        for f in r["figures"]:
+            known_ids.add(str(f["id"]))
+
+    for field in ("confirmed_findings", "exploratory_clues", "negative_results"):
+        for item in spec.get(field) or []:
+            if not isinstance(item, dict):
+                continue
+            refs: list[str] = []
+            if isinstance(item.get("figure_id"), str) and item["figure_id"].strip():
+                refs.append(item["figure_id"].strip())
+            if isinstance(item.get("figure_ids"), list):
+                refs.extend(str(x).strip() for x in item["figure_ids"] if str(x).strip())
+            for fid in refs:
+                if fid not in known_ids:
+                    raise PlottingError(
+                        exit_code=EXIT_DATA,
+                        error_code="UNKNOWN_FINDING_FIGURE",
+                        reason=(
+                            f"证据链核验失败：`{field}` 中引用的图表编号 `{fid}` "
+                            "不在上游已归档的图表列表中，无法实现图文对应。"
+                        ),
+                        suggestion=(
+                            f"请将 `{field}` 中的 `figure_id`/`figure_ids` 修改为实际存在的图表编号"
+                            f"（当前可用：{', '.join(sorted(known_ids))}）。"
+                        ),
+                        details={"field": field, "figure_id": fid, "available": sorted(known_ids)},
+                    )
+
+
+def _prepare_findings_and_figures(
+    spec: dict[str, Any],
+    archived_figures: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """将核心发现与图表一一绑定并分配连续中文图号（图 1、图 2…），未显式绑定的图归入核心发现配套区。"""
     verdict = spec["verdict"].strip()
     is_stop = verdict == "negative_stop"
+    figure_notes = spec.get("figure_notes") or {}
+    figure_titles = spec.get("figure_titles") or {}
 
-    # 1. 核心发现
-    sec1: list[str] = [f"综合结论：{spec['verdict_summary']}"]
-    confirmed = [str(x).strip() for x in spec["confirmed_findings"] if str(x).strip()]
-    clues = [str(x).strip() for x in spec["exploratory_clues"] if str(x).strip()]
-    negatives = [str(x).strip() for x in spec["negative_results"] if str(x).strip()]
+    fig_by_id: dict[str, dict[str, Any]] = {}
+    for fig in archived_figures:
+        fid = str(fig["id"])
+        fig_copy = dict(fig)
+        fig_copy["display_title"] = str(figure_titles.get(fid) or fid).strip()
+        fig_copy["note"] = str(
+            figure_notes.get(fid) or "该图展示对应统计验证结果，可结合文末底表核对具体数值。"
+        ).strip()
+        fig_by_id[fid] = fig_copy
+
+    findings: list[dict[str, Any]] = []
+    confirmed = _normalize_finding_entries(
+        spec["confirmed_findings"], category="confirmed", category_label="已确认发现"
+    )
+    clues = _normalize_finding_entries(
+        spec["exploratory_clues"], category="exploratory", category_label="探索性线索"
+    )
+    negatives = _normalize_finding_entries(
+        spec["negative_results"], category="negative", category_label="阴性结果"
+    )
 
     if confirmed:
-        for item in confirmed:
-            sec1.append(f"【已确认发现】{item}")
+        findings.extend(confirmed)
     elif is_stop:
-        sec1.append("【诚实叫停结论】暂无可靠阳性发现，原研究假说在现有公开队列中未能成立。")
+        findings.append(
+            {
+                "category": "negative",
+                "category_label": "诚实叫停结论",
+                "title": "",
+                "text": "暂无可靠阳性发现，原研究假说在现有公开队列中未能成立。",
+                "figure_ids": [],
+            }
+        )
     else:
-        sec1.append("当前暂无满足全部主验证门槛的已确认发现，以下结果仅作为探索性线索参考。")
+        findings.append(
+            {
+                "category": "exploratory",
+                "category_label": "阶段说明",
+                "title": "",
+                "text": "当前暂无满足全部主验证门槛的已确认发现，以下结果仅作为探索性线索参考。",
+                "figure_ids": [],
+            }
+        )
+    findings.extend(clues)
+    findings.extend(negatives)
 
-    for item in clues:
-        sec1.append(f"【探索性线索】{item}")
-    for item in negatives:
-        sec1.append(f"【阴性结果】{item}")
+    # 按在核心发现中首次出现的顺序分配连续中文图号（图 1、图 2...）
+    assigned_num: dict[str, int] = {}
+    next_num = 1
+    for entry in findings:
+        attached: list[dict[str, Any]] = []
+        for fid in entry["figure_ids"]:
+            if fid not in fig_by_id:
+                continue
+            if fid not in assigned_num:
+                assigned_num[fid] = next_num
+                next_num += 1
+            fig_obj = dict(fig_by_id[fid])
+            fig_obj["fig_num"] = assigned_num[fid]
+            attached.append(fig_obj)
+        entry["figures"] = attached
+
+    # 未显式绑定到具体某条发现的其余核心图，同样紧接在“1. 核心发现”中连续编号展示
+    unlinked_figures: list[dict[str, Any]] = []
+    for fig in archived_figures:
+        fid = str(fig["id"])
+        if fid not in assigned_num:
+            assigned_num[fid] = next_num
+            next_num += 1
+            fig_obj = dict(fig_by_id[fid])
+            fig_obj["fig_num"] = assigned_num[fid]
+            unlinked_figures.append(fig_obj)
+
+    return findings, unlinked_figures
+
+
+def _build_remaining_sections(spec: dict[str, Any]) -> list[tuple[str, list[str]]]:
+    """构造书面化中文报告第 2–5 节内容，支持 negative_stop 诚实叫停。"""
+    verdict = spec["verdict"].strip()
+    is_stop = verdict == "negative_stop"
 
     # 2. 证据可信度
     sec2: list[str] = [
         f"当前证据等级判定：**{VERDICT_LABELS[verdict]}**。",
     ]
     if verdict == "confirmed":
-        sec2.append("已通过预设独立队列验证与完整底表/图表证据链核验，数值可与下方复核底表逐项对照。")
+        sec2.append("已通过预设独立队列验证与完整底表/图表证据链核验，数值可与文末复核底表逐项对照。")
     elif verdict == "exploratory":
         sec2.append("当前证据处于探索阶段（可能受样本量、亚群人数或单队列条件限制），尚不足以作为确证性结论。")
     else:
@@ -783,7 +992,6 @@ def _build_five_sections(spec: dict[str, Any]) -> list[tuple[str, list[str]]]:
         ]
 
     return [
-        ("1. 核心发现", sec1),
         ("2. 证据可信度", sec2),
         ("3. 解释边界与局限", sec3),
         ("4. 湿实验投入评估", sec4),
@@ -791,10 +999,24 @@ def _build_five_sections(spec: dict[str, Any]) -> list[tuple[str, list[str]]]:
     ]
 
 
+def _render_md_figure_block(fig: dict[str, Any]) -> list[str]:
+    num = fig["fig_num"]
+    title = fig["display_title"]
+    note = fig["note"]
+    return [
+        f"![图 {num}：{title}]({fig['rel_png']})",
+        "",
+        f"> **图 {num}（{title}）读图说明**：{note}",
+        f"> *文件归档：300 dpi 位图 `{fig['rel_png']}` ｜ 可编辑矢量图 `{fig['rel_vector']}`*",
+        "",
+    ]
+
+
 def _render_markdown(
     spec: dict[str, Any],
-    sections: list[tuple[str, list[str]]],
-    archived_figures: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+    unlinked_figures: list[dict[str, Any]],
+    remaining_sections: list[tuple[str, list[str]]],
     archived_tables: list[dict[str, Any]],
 ) -> str:
     lines: list[str] = [
@@ -804,28 +1026,45 @@ def _render_markdown(
         f"- **综合结论分级**：{VERDICT_LABELS[spec['verdict']]}",
         f"- **生成时间（UTC）**：{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}",
         "",
+        "## 1. 核心发现",
+        "",
+        f"**综合结论**：{spec['verdict_summary']}",
+        "",
     ]
 
-    for title, bullets in sections:
+    for entry in findings:
+        figs = entry["figures"]
+        fig_ref_suffix = (
+            "（见" + "、".join(f"图 {f['fig_num']}" for f in figs) + "）" if figs else ""
+        )
+        title_part = f"｜{entry['title']}" if entry["title"] else ""
+        if figs:
+            lines.append(f"### 【{entry['category_label']}】{title_part}{fig_ref_suffix}")
+            lines.append("")
+            lines.append(entry["text"])
+            lines.append("")
+            for fig in figs:
+                lines.extend(_render_md_figure_block(fig))
+        else:
+            prefix = f"【{entry['category_label']}】"
+            lead = f"{entry['title']}：" if entry["title"] else ""
+            lines.append(f"- {prefix}{lead}{entry['text']}")
+            lines.append("")
+
+    if unlinked_figures:
+        lines.append("### 配套核心图表与读图说明")
+        lines.append("")
+        for fig in unlinked_figures:
+            lines.extend(_render_md_figure_block(fig))
+
+    for title, bullets in remaining_sections:
         lines.append(f"## {title}")
         lines.append("")
         for b in bullets:
             lines.append(f"- {b}")
         lines.append("")
 
-    lines.append("## 6. 核心图表与大白话读图说明")
-    lines.append("")
-    figure_notes = spec.get("figure_notes") or {}
-    for fig in archived_figures:
-        fid = fig["id"]
-        note = str(figure_notes.get(fid) or "该图展示对应统计验证结果，可结合下方底表核对具体数值。")
-        lines.append(f"### 图 `{fid}`")
-        lines.append(f"- 读图说明：{note}")
-        lines.append(f"- 300 dpi 位图：`{fig['rel_png']}`")
-        lines.append(f"- 可编辑矢量图：`{fig['rel_vector']}`")
-        lines.append("")
-
-    lines.append("## 7. 统计底表核对摘要")
+    lines.append("## 6. 统计底表核对摘要")
     lines.append("")
     for tbl in archived_tables:
         lines.append(f"### 底表 `{tbl['bundle_name']}`")
@@ -840,7 +1079,7 @@ def _render_markdown(
                 lines.append("| " + " | ".join(safe_r) + " |")
         lines.append("")
 
-    lines.append("## 8. 复核底包与复现信息")
+    lines.append("## 7. 复核底包与复现信息")
     lines.append("")
     lines.append("- 完整统计底表、300 dpi 位图与矢量图副本、运行参数及环境版本信息均已离线归档至 `audit_bundle/` 目录。")
     lines.append("- `audit_bundle/environment.json` 仅记录 Python 与科学计算包版本，不包含任何系统环境变量或密钥。")
@@ -852,46 +1091,82 @@ def _esc(val: Any) -> str:
     return html.escape(redact_text(str(val)), quote=True)
 
 
+def _render_html_figure_card(fig: dict[str, Any]) -> str:
+    num = fig["fig_num"]
+    title = fig["display_title"]
+    note = fig["note"]
+    # 严格相对路径 + URL 编码路径段以兼容中文和空格文件名，绝不内联 <svg>
+    rel_png_parts = [urllib.parse.quote(p) for p in Path(fig["rel_png"]).parts]
+    img_src = "/".join(rel_png_parts)
+    return (
+        '        <figure class="fig-card">\n'
+        f'          <img src="{html.escape(img_src, quote=True)}" alt="{_esc(f"图 {num}：{title}")}" />\n'
+        "          <figcaption>\n"
+        f"            <div class=\"fig-note\"><strong>图 {num}（{_esc(title)}）读图说明：</strong>{_esc(note)}</div>\n"
+        f'            <div class="meta-line">300 dpi 位图：{_esc(fig["rel_png"])} ｜ 可编辑矢量图：{_esc(fig["rel_vector"])}</div>\n'
+        "          </figcaption>\n"
+        "        </figure>"
+    )
+
+
 def _render_html(
     spec: dict[str, Any],
-    sections: list[tuple[str, list[str]]],
-    archived_figures: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+    unlinked_figures: list[dict[str, Any]],
+    remaining_sections: list[tuple[str, list[str]]],
     archived_tables: list[dict[str, Any]],
 ) -> str:
-    """生成离线自包含、全量 html.escape 转义、严禁内联 <svg> 与外链 URL 的中文报告 HTML。"""
+    """生成离线自包含、图文紧贴一一对应、全量 html.escape 转义防 XSS 的中文报告 HTML。"""
     verdict = spec["verdict"].strip()
     badge_class = {
         "confirmed": "badge-confirmed",
         "exploratory": "badge-exploratory",
         "negative_stop": "badge-stop",
     }[verdict]
+    cat_badge_map = {
+        "confirmed": "tag-confirmed",
+        "exploratory": "tag-exploratory",
+        "negative": "tag-negative",
+    }
+
+    finding_blocks: list[str] = []
+    for entry in findings:
+        tag_cls = cat_badge_map.get(entry["category"], "tag-exploratory")
+        figs = entry["figures"]
+        fig_ref = (
+            "（见" + "、".join(f"图 {f['fig_num']}" for f in figs) + "）" if figs else ""
+        )
+        title_html = f'<span class="finding-title">{_esc(entry["title"])}</span>' if entry["title"] else ""
+        ref_html = f'<span class="fig-ref">{_esc(fig_ref)}</span>' if fig_ref else ""
+        figs_html = "\n".join(_render_html_figure_card(f) for f in figs)
+        finding_blocks.append(
+            '      <div class="finding-block">\n'
+            '        <div class="finding-head">\n'
+            f'          <span class="tag {tag_cls}">{_esc(entry["category_label"])}</span>'
+            f"{title_html}{ref_html}\n"
+            "        </div>\n"
+            f'        <p class="finding-text">{_esc(entry["text"])}</p>\n'
+            + (f"{figs_html}\n" if figs_html else "")
+            + "      </div>"
+        )
+
+    if unlinked_figures:
+        unlinked_html = "\n".join(_render_html_figure_card(f) for f in unlinked_figures)
+        finding_blocks.append(
+            '      <div class="finding-block">\n'
+            '        <div class="finding-head"><span class="finding-title">配套核心图表与读图说明</span></div>\n'
+            f"{unlinked_html}\n"
+            "      </div>"
+        )
 
     section_cards: list[str] = []
-    for title, bullets in sections:
+    for title, bullets in remaining_sections:
         li_html = "\n".join(f"        <li>{_esc(b.replace('**', ''))}</li>" for b in bullets)
         section_cards.append(
             f'    <section class="card">\n'
             f"      <h2>{_esc(title)}</h2>\n"
             f"      <ul>\n{li_html}\n      </ul>\n"
             f"    </section>"
-        )
-
-    figure_notes = spec.get("figure_notes") or {}
-    figure_cards: list[str] = []
-    for fig in archived_figures:
-        fid = fig["id"]
-        note = str(figure_notes.get(fid) or "该图展示对应统计验证结果，可结合下方统计底表核对具体数值。")
-        # 严格相对路径 + URL 编码路径段以兼容中文和空格文件名，绝不内联 <svg>
-        rel_png_parts = [urllib.parse.quote(p) for p in Path(fig["rel_png"]).parts]
-        img_src = "/".join(rel_png_parts)
-        figure_cards.append(
-            f'      <figure class="fig-card">\n'
-            f'        <img src="{html.escape(img_src, quote=True)}" alt="{_esc(fid)}" />\n'
-            f"        <figcaption>\n"
-            f"          <strong>图 {_esc(fid)}</strong>：{_esc(note)}<br />\n"
-            f'          <span class="meta-line">位图：{_esc(fig["rel_png"])} ｜ 矢量图：{_esc(fig["rel_vector"])}</span>\n'
-            f"        </figcaption>\n"
-            f"      </figure>"
         )
 
     table_blocks: list[str] = []
@@ -958,9 +1233,9 @@ def _render_html(
       margin-bottom: 18px;
     }}
     h1 {{ margin: 0 0 10px; font-size: 1.55rem; color: var(--accent); }}
-    h2 {{ margin: 0 0 12px; font-size: 1.15rem; color: var(--accent); border-bottom: 1px solid var(--border); padding-bottom: 6px; }}
+    h2 {{ margin: 0 0 14px; font-size: 1.15rem; color: var(--accent); border-bottom: 1px solid var(--border); padding-bottom: 6px; }}
     h3 {{ margin: 12px 0 6px; font-size: 1rem; color: var(--ink); }}
-    .meta-line {{ color: var(--muted); font-size: 0.9rem; margin: 4px 0; }}
+    .meta-line {{ color: var(--muted); font-size: 0.88rem; margin: 4px 0; }}
     .badge {{
       display: inline-block;
       padding: 4px 12px;
@@ -976,26 +1251,70 @@ def _render_html(
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 18px 24px;
+      padding: 20px 24px;
       margin-bottom: 14px;
     }}
+    .summary-lead {{
+      background: #f0f5fa;
+      border-left: 4px solid var(--accent);
+      padding: 10px 14px;
+      border-radius: 4px;
+      margin: 0 0 16px;
+      font-size: 0.98rem;
+    }}
+    .finding-block {{
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 14px 16px;
+      margin-bottom: 14px;
+      background: #fcfdfe;
+    }}
+    .finding-block:last-child {{ margin-bottom: 0; }}
+    .finding-head {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+    }}
+    .finding-title {{ font-weight: 600; color: var(--ink); font-size: 1rem; }}
+    .fig-ref {{ color: var(--accent); font-weight: 600; font-size: 0.92rem; }}
+    .finding-text {{ margin: 4px 0 8px; font-size: 0.96rem; }}
+    .tag {{
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 4px;
+      font-size: 0.8rem;
+      font-weight: 600;
+    }}
+    .tag-confirmed {{ background: #e8f6ef; color: #145a32; border: 1px solid #a9dfbf; }}
+    .tag-exploratory {{ background: #fef9e7; color: #7d6608; border: 1px solid #f9e79f; }}
+    .tag-negative {{ background: #fdedec; color: #922b21; border: 1px solid #f5b7b1; }}
     ul {{ margin: 0; padding-left: 20px; }}
     li {{ margin-bottom: 6px; }}
     .fig-card {{
-      margin: 14px 0;
-      padding: 14px;
-      border: 1px solid var(--border);
+      margin: 10px 0 2px;
+      padding: 12px;
+      border: 1px solid #e2e8ef;
       border-radius: 6px;
-      background: #fafcfd;
+      background: #ffffff;
     }}
     .fig-card img {{
       display: block;
       max-width: 100%;
       height: auto;
       margin: 0 auto 10px;
-      border: 1px solid #e5eaef;
+      border: 1px solid #eef2f6;
     }}
-    .fig-card figcaption {{ font-size: 0.94rem; color: var(--ink); }}
+    .fig-note {{
+      background: #f7f9fb;
+      border-left: 3px solid #7f9bb8;
+      padding: 8px 12px;
+      border-radius: 3px;
+      font-size: 0.92rem;
+      color: var(--ink);
+      margin-bottom: 6px;
+    }}
     .table-wrap {{ overflow-x: auto; margin-top: 8px; }}
     table {{ border-collapse: collapse; width: 100%; font-size: 0.88rem; }}
     th, td {{ border: 1px solid var(--border); padding: 6px 10px; text-align: left; }}
@@ -1012,15 +1331,16 @@ def _render_html(
       <span class="badge {badge_class}">{_esc(VERDICT_LABELS[verdict])}</span>
     </header>
 
+    <section class="card">
+      <h2>1. 核心发现</h2>
+      <p class="summary-lead"><strong>综合结论：</strong>{_esc(spec['verdict_summary'])}</p>
+{chr(10).join(finding_blocks)}
+    </section>
+
 {chr(10).join(section_cards)}
 
     <section class="card">
-      <h2>6. 核心图表与大白话读图说明</h2>
-{chr(10).join(figure_cards)}
-    </section>
-
-    <section class="card">
-      <h2>7. 统计底表核对摘要</h2>
+      <h2>6. 统计底表核对摘要</h2>
 {chr(10).join(table_blocks)}
     </section>
 
@@ -1083,10 +1403,11 @@ def cmd_report(args: argparse.Namespace) -> int:
     spec_path = Path(args.summary_spec)
     out_dir = Path(args.output_dir)
 
-    # 阶段 1：严格前置全量校验（先拦输出目录 symlink，再校验规范与上游资产，未通过不建目录不留脏文件）
+    # 阶段 1：严格前置全量校验（先拦输出目录 symlink，再校验规范、上游资产与图文绑定，未通过不建目录不留脏文件）
     _assert_safe_write_target(out_dir, out_dir.name)
     spec = _validate_summary_spec(spec_path)
     validated_runs = _load_and_validate_runs(run_paths, explicit_roots, out_dir)
+    _validate_finding_figure_refs(spec, validated_runs)
 
     bundle_dir = out_dir / "audit_bundle"
     bundle_tables_dir = bundle_dir / "tables"
@@ -1191,9 +1512,10 @@ def cmd_report(args: argparse.Namespace) -> int:
         label=manifest_path.name,
     )
 
-    sections = _build_five_sections(spec)
-    md_text = _render_markdown(spec, sections, archived_figures, archived_tables)
-    html_text = _render_html(spec, sections, archived_figures, archived_tables)
+    findings, unlinked_figures = _prepare_findings_and_figures(spec, archived_figures)
+    remaining_sections = _build_remaining_sections(spec)
+    md_text = _render_markdown(spec, findings, unlinked_figures, remaining_sections, archived_tables)
+    html_text = _render_html(spec, findings, unlinked_figures, remaining_sections, archived_tables)
 
     _write_text_utf8(report_md, md_text, label=report_md.name)
     _write_text_utf8(report_html, html_text, label=report_html.name)

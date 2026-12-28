@@ -1151,3 +1151,86 @@ def test_output_parent_symlink_creates_zero_external_dirs_and_input_symlink_bloc
         )
     assert ei_big416.value.exit_code == 40
     assert not (tmp_path / "big416.tsv").exists()
+
+
+def test_plotting_report_inline_figures_with_findings_and_invalid_ref_blocked(
+    tmp_path: Path,
+) -> None:
+    """图文紧贴一一对应：核心发现内直接嵌入对应图表与读图说明，无效图号前置拦截且全量防 XSS。"""
+    meta_path = _create_valid_run(tmp_path / "run_inline")
+    xss = '<script>alert("fig")</script>'
+    spec = {
+        "project_title": "图文对应排版验证",
+        "research_question": "确认每条核心发现下方紧跟对应图与读图说明",
+        "verdict": "confirmed",
+        "verdict_summary": "主验证队列支持核心发现",
+        "confirmed_findings": [
+            {
+                "title": f"总生存分析 {xss}",
+                "text": "高特征评分与总生存期缩短显著相关（HR=1.85）。",
+                "figure_id": "plot1",
+            }
+        ],
+        "exploratory_clues": ["纯字符串旧格式条目继续兼容"],
+        "negative_results": [],
+        "limitations_and_confounders": ["组织评分不直接等同细胞数量增加"],
+        "wetlab_priorities": ["优先开展免疫荧光共定位验证"],
+        "figure_titles": {"plot1": f"总生存 Kaplan-Meier 曲线 {xss}"},
+        "figure_notes": {"plot1": "横轴为随访时间，纵轴为生存率；红线低于蓝线。"},
+    }
+    spec_path = tmp_path / "inline_spec.json"
+    spec_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+
+    out_dir = tmp_path / "out_inline"
+    rc = plotting.main(
+        [
+            "report",
+            "--runs",
+            str(meta_path),
+            "--summary-spec",
+            str(spec_path),
+            "--output-dir",
+            str(out_dir),
+            "--json",
+        ]
+    )
+    assert rc == 0
+
+    md = (out_dir / "report.md").read_text(encoding="utf-8")
+    sec1_pos = md.index("## 1. 核心发现")
+    sec2_pos = md.index("## 2. 证据可信度")
+    sec1_body = md[sec1_pos:sec2_pos]
+    assert "见图 1" in sec1_body
+    assert "![图 1：" in sec1_body
+    assert "图 1（" in sec1_body and "读图说明" in sec1_body
+    assert "## 6. 核心图表" not in md
+
+    html_text = (out_dir / "report.html").read_text(encoding="utf-8")
+    assert '<script>alert("fig")</script>' not in html_text
+    assert "&lt;script&gt;alert(&quot;fig&quot;)&lt;/script&gt;" in html_text
+    h1_pos = html_text.index("<h2>1. 核心发现</h2>")
+    h2_pos = html_text.index("<h2>2. 证据可信度</h2>")
+    assert "<img src=" in html_text[h1_pos:h2_pos]
+    assert "读图说明" in html_text[h1_pos:h2_pos]
+
+    # 绑定不存在的 figure_id -> 前置返回 20 且不生成脏报告
+    bad_spec = dict(spec)
+    bad_spec["confirmed_findings"] = [{"text": "指向不存在的图", "figure_ids": ["nonexistent_fig"]}]
+    bad_spec_path = tmp_path / "bad_inline_spec.json"
+    bad_spec_path.write_text(json.dumps(bad_spec, ensure_ascii=False), encoding="utf-8")
+    out_bad = tmp_path / "out_bad_inline"
+    rc_bad = plotting.main(
+        [
+            "report",
+            "--runs",
+            str(meta_path),
+            "--summary-spec",
+            str(bad_spec_path),
+            "--output-dir",
+            str(out_bad),
+            "--json",
+        ]
+    )
+    assert rc_bad == 20
+    assert not (out_bad / "report.md").exists()
+    assert not (out_bad / "report.html").exists()
