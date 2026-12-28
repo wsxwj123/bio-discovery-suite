@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
+import importlib.metadata
 import json
 import math
 import os
@@ -26,8 +27,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import matplotlib
-import matplotlib.pyplot as plt
 import pandas as pd
 
 # ---------------------------------------------------------------------------
@@ -70,8 +69,9 @@ SENSITIVE_ENV_VARS: tuple[str, ...] = (
 )
 
 URL_QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&](?:api_key|apikey|email|token)=)[^&\s\"'<>]+"
+    r"(?i)([?&](?:api_key|apikey|email|token|access_token)=)[^&\s\"'<>]+"
 )
+PERCENT_HEX_RE = re.compile(r"%[0-9A-F]{2}")
 
 ALLOWED_VERDICTS: frozenset[str] = frozenset({"confirmed", "exploratory", "negative_stop"})
 
@@ -88,8 +88,12 @@ VERDICT_LABELS: dict[str, str] = {
 
 
 def apply_academic_style(*, font_size: float = 10.0) -> None:
-    """配置统一学术绘图风格，确保导出的 PDF/SVG 可编辑字体且中英文清晰。"""
-    matplotlib.use("Agg", force=False)
+    """配置统一学术绘图风格，确保无头 Linux 可用 Agg 后端且导出 PDF/SVG 字体可编辑。"""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
     plt.rcParams.update(
         {
             "figure.facecolor": "white",
@@ -124,7 +128,7 @@ def apply_academic_style(*, font_size: float = 10.0) -> None:
 
 
 def save_figure(
-    fig: matplotlib.figure.Figure,
+    fig: Any,
     out_dir: str | Path,
     stem: str,
     *,
@@ -132,13 +136,20 @@ def save_figure(
     dpi: int = 300,
 ) -> dict[str, str]:
     """同步输出 300 dpi PNG 位图与可编辑矢量图（SVG/PDF），返回各格式路径字典。"""
+    import matplotlib
+
+    if "matplotlib.pyplot" not in sys.modules:
+        matplotlib.use("Agg")
+
     target_dir = Path(out_dir)
+    _assert_safe_write_target(target_dir, target_dir.name)
     target_dir.mkdir(parents=True, exist_ok=True)
     safe_stem = re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+", "_", stem).strip("_") or "figure"
     saved: dict[str, str] = {}
     for fmt in formats:
         ext = fmt.lower().lstrip(".")
         out_path = target_dir / f"{safe_stem}.{ext}"
+        _assert_safe_write_target(out_path, out_path.name)
         save_kwargs: dict[str, Any] = {"bbox_inches": "tight", "facecolor": "white"}
         if ext == "png":
             save_kwargs["dpi"] = max(int(dpi), 300)
@@ -178,9 +189,14 @@ def _collect_secret_literals() -> list[str]:
         if not raw or len(raw) < 3:
             continue
         variants.add(raw)
-        variants.add(urllib.parse.quote(raw, safe=""))
-        variants.add(urllib.parse.quote(raw))
-        variants.add(urllib.parse.quote_plus(raw))
+        for encoded in (
+            urllib.parse.quote(raw, safe=""),
+            urllib.parse.quote(raw),
+            urllib.parse.quote_plus(raw),
+        ):
+            variants.add(encoded)
+            variants.add(PERCENT_HEX_RE.sub(lambda m: m.group(0).lower(), encoded))
+            variants.add(encoded.lower())
     return sorted(variants, key=len, reverse=True)
 
 
@@ -266,25 +282,65 @@ def _sha256_file(path: Path) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _normalize_darwin_system_alias(abs_path: Path) -> Path:
+    """在 macOS 上将系统自带根别名（/var、/tmp、/etc）映射到 /private/*，不误杀合法路径。"""
+    if sys.platform != "darwin":
+        return abs_path
+    parts = abs_path.parts
+    if len(parts) >= 2 and parts[0] == "/" and parts[1] in {"var", "tmp", "etc"}:
+        return Path("/private", *parts[1:])
+    return abs_path
+
+
+def _check_no_symlink_components(
+    path: Path,
+    label: str,
+    *,
+    must_exist: bool,
+    error_code: str = "ASSET_SYMLINK_FORBIDDEN",
+) -> None:
+    """从真实文件系统根向下逐级 os.lstat，拦截中间目录或末级文件为符号链接（symlink）。"""
+    abs_path = Path(os.path.normpath(os.path.abspath(str(path))))
+    check_path = _normalize_darwin_system_alias(abs_path)
+    cur = Path(check_path.anchor)
+    for part in check_path.parts[1:]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError as exc:
+            if must_exist:
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="ASSET_MISSING",
+                    reason=f"找不到所需的{label}文件或目录：{path.name}",
+                    suggestion="请确认上游分析已完整产出该文件，且路径配置无误后再重新生成报告。",
+                    details={"asset_label": label, "path": str(path)},
+                ) from exc
+            return
+        if stat.S_ISLNK(st.st_mode):
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code=error_code,
+                reason=f"安全门禁拦截了符号链接（symlink）路径：{label}（`{cur.name}`），严禁读取或覆写符号链接。",
+                suggestion="请移除路径及其父目录中的符号链接，使用真实常规目录与文件后重试。",
+                details={"asset_label": label, "symlink_segment": cur.name},
+            )
+
+
 def _assert_not_symlink_path(path: Path, label: str) -> None:
-    try:
-        st = os.lstat(path)
-    except OSError as exc:
-        raise PlottingError(
-            exit_code=EXIT_DATA,
-            error_code="ASSET_MISSING",
-            reason=f"找不到所需的{label}文件：{path.name}",
-            suggestion="请确认上游分析已完整产出该文件，且路径配置无误后再重新生成报告。",
-            details={"asset_label": label, "path": str(path)},
-        ) from exc
-    if stat.S_ISLNK(st.st_mode):
-        raise PlottingError(
-            exit_code=EXIT_DATA,
-            error_code="ASSET_SYMLINK_FORBIDDEN",
-            reason=f"安全门禁拦截了符号链接（symlink）{label}：{path.name}，严禁引用符号链接资产。",
-            suggestion="请将真实常规文件复制到合法运行目录内，并移除符号链接后重试。",
-            details={"asset_label": label, "path": str(path)},
-        )
+    _check_no_symlink_components(path, label, must_exist=True, error_code="ASSET_SYMLINK_FORBIDDEN")
+
+
+def _assert_safe_write_target(path: Path, label: str) -> None:
+    _check_no_symlink_components(path, label, must_exist=False, error_code="OUTPUT_SYMLINK_FORBIDDEN")
+
+
+def _write_text_utf8(path: Path, content: str, label: str | None = None) -> None:
+    _assert_safe_write_target(path, label or path.name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    normalized = redact_text(content).replace("\r\n", "\n")
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(normalized)
 
 
 def _validate_asset_file(
@@ -631,11 +687,12 @@ def _load_and_validate_runs(
 
 
 def _safe_copy_text_redacted(src: Path, dst: Path) -> None:
+    _assert_safe_write_target(dst, dst.name)
     dst.parent.mkdir(parents=True, exist_ok=True)
     text_exts = {".csv", ".tsv", ".txt", ".json", ".md", ".svg", ".gmt"}
     if src.suffix.lower() in text_exts:
-        raw = src.read_text(encoding="utf-8", errors="replace")
-        dst.write_text(redact_text(raw), encoding="utf-8")
+        raw = src.read_text(encoding="utf-8-sig", errors="replace")
+        _write_text_utf8(dst, raw, label=dst.name)
     else:
         shutil.copyfile(src, dst)
 
@@ -646,7 +703,7 @@ def _preview_csv_table(path: Path, max_rows: int = 8) -> tuple[list[str], list[l
         return [], []
     sep = "\t" if path.suffix.lower() == ".tsv" else ","
     try:
-        df = pd.read_csv(path, sep=sep, nrows=max_rows)
+        df = pd.read_csv(path, sep=sep, nrows=max_rows, encoding="utf-8-sig")
     except Exception:
         return [], []
     cols = [redact_text(str(c)) for c in df.columns]
@@ -978,14 +1035,15 @@ def _render_html(
 
 
 def _collect_safe_environment_info(validated_runs: list[dict[str, Any]]) -> dict[str, Any]:
-    """收集仅含软件版本与参数摘要的环境信息，严禁导出 os.environ。"""
+    """收集仅含软件版本与参数摘要的环境信息，严禁导出 os.environ 且不触发重型模块导入。"""
     pkg_versions: dict[str, str] = {}
-    for mod_name in ("numpy", "pandas", "scipy", "matplotlib", "openpyxl", "h5py"):
+    for pkg_name in ("numpy", "pandas", "scipy", "matplotlib", "openpyxl", "h5py"):
         try:
-            mod = __import__(mod_name)
-            pkg_versions[mod_name] = str(getattr(mod, "__version__", "unknown"))
+            pkg_versions[pkg_name] = importlib.metadata.version(pkg_name)
+        except importlib.metadata.PackageNotFoundError:
+            pkg_versions[pkg_name] = "not_installed"
         except Exception:
-            pkg_versions[mod_name] = "not_installed"
+            pkg_versions[pkg_name] = "unknown"
 
     runs_meta_summary = []
     for r in validated_runs:
@@ -1029,11 +1087,32 @@ def cmd_report(args: argparse.Namespace) -> int:
     spec = _validate_summary_spec(spec_path)
     validated_runs = _load_and_validate_runs(run_paths, explicit_roots, out_dir)
 
-    # 阶段 2：校验全部通过，开始落盘归档复核底包与报告三件套
     bundle_dir = out_dir / "audit_bundle"
     bundle_tables_dir = bundle_dir / "tables"
     bundle_figures_dir = bundle_dir / "figures"
     bundle_runs_dir = bundle_dir / "runs"
+    report_md = out_dir / "report.md"
+    report_html = out_dir / "report.html"
+    summary_path = out_dir / "report_agent_summary.json"
+    env_path = bundle_dir / "environment.json"
+    manifest_path = bundle_dir / "bundle_manifest.json"
+
+    # 前置校验输出目录与所有固定目标文件均非 symlink，防止半途覆写外部文件或残留脏文件
+    for target_p in (
+        out_dir,
+        bundle_dir,
+        bundle_tables_dir,
+        bundle_figures_dir,
+        bundle_runs_dir,
+        report_md,
+        report_html,
+        summary_path,
+        env_path,
+        manifest_path,
+    ):
+        _assert_safe_write_target(target_p, target_p.name)
+
+    # 阶段 2：校验全部通过，开始落盘归档复核底包与报告三件套
     for d in (out_dir, bundle_dir, bundle_tables_dir, bundle_figures_dir, bundle_runs_dir):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -1041,25 +1120,29 @@ def cmd_report(args: argparse.Namespace) -> int:
     archived_figures: list[dict[str, Any]] = []
 
     for r in validated_runs:
-        run_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", r["run_id"]).strip("_") or f"run_{r['run_idx']:02d}"
-        run_copy = bundle_runs_dir / f"{run_tag}_run_meta.json"
-        run_copy.write_text(
-            redact_text(json.dumps(redact_obj(r["meta"]), ensure_ascii=False, indent=2)) + "\n",
-            encoding="utf-8",
+        run_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", r["run_id"]).strip("_") or "run"
+        run_prefix = f"r{r['run_idx']:02d}_{run_tag}"
+        run_copy = bundle_runs_dir / f"{run_prefix}_run_meta.json"
+        _write_text_utf8(
+            run_copy,
+            json.dumps(redact_obj(r["meta"]), ensure_ascii=False, indent=2) + "\n",
+            label=run_copy.name,
         )
 
         for t_idx, t in enumerate(r["tables"], 1):
             src = t["source_path"]
-            dst_name = f"{run_tag}_{t_idx:02d}_{src.name}"
+            dst_name = f"{run_prefix}_{t_idx:02d}_{src.name}"
             dst = bundle_tables_dir / dst_name
             _safe_copy_text_redacted(src, dst)
+            # 对最终脱敏落盘文件重算 SHA-256，确保 manifest 哈希与实际归档文件严格一致
+            archived_sha = _sha256_file(dst)
             archived_tables.append(
                 {
                     "run_id": r["run_id"],
                     "bundle_name": dst_name,
                     "rel_path": f"audit_bundle/tables/{dst_name}",
                     "size_bytes": dst.stat().st_size,
-                    "sha256": t["sha256"],
+                    "sha256": archived_sha,
                     "preview": _preview_csv_table(dst),
                 }
             )
@@ -1067,8 +1150,8 @@ def cmd_report(args: argparse.Namespace) -> int:
         for f_idx, f in enumerate(r["figures"], 1):
             png_src = f["png_path"]
             vec_src = f["vector_path"]
-            png_name = f"{run_tag}_{f_idx:02d}_{png_src.name}"
-            vec_name = f"{run_tag}_{f_idx:02d}_{vec_src.name}"
+            png_name = f"{run_prefix}_{f_idx:02d}_{png_src.name}"
+            vec_name = f"{run_prefix}_{f_idx:02d}_{vec_src.name}"
             png_dst = bundle_figures_dir / png_name
             vec_dst = bundle_figures_dir / vec_name
             _safe_copy_text_redacted(png_src, png_dst)
@@ -1080,15 +1163,16 @@ def cmd_report(args: argparse.Namespace) -> int:
                     "rel_png": f"audit_bundle/figures/{png_name}",
                     "rel_vector": f"audit_bundle/figures/{vec_name}",
                     "vector_kind": f["vector_kind"],
-                    "png_sha256": f["png_sha256"],
-                    "vector_sha256": f["vector_sha256"],
+                    "png_sha256": _sha256_file(png_dst),
+                    "vector_sha256": _sha256_file(vec_dst),
                 }
             )
 
     env_info = _collect_safe_environment_info(validated_runs)
-    (bundle_dir / "environment.json").write_text(
-        redact_text(json.dumps(redact_obj(env_info), ensure_ascii=False, indent=2)) + "\n",
-        encoding="utf-8",
+    _write_text_utf8(
+        env_path,
+        json.dumps(redact_obj(env_info), ensure_ascii=False, indent=2) + "\n",
+        label=env_path.name,
     )
 
     bundle_manifest = {
@@ -1100,19 +1184,18 @@ def cmd_report(args: argparse.Namespace) -> int:
         ],
         "figures": archived_figures,
     }
-    (bundle_dir / "bundle_manifest.json").write_text(
-        redact_text(json.dumps(redact_obj(bundle_manifest), ensure_ascii=False, indent=2)) + "\n",
-        encoding="utf-8",
+    _write_text_utf8(
+        manifest_path,
+        json.dumps(redact_obj(bundle_manifest), ensure_ascii=False, indent=2) + "\n",
+        label=manifest_path.name,
     )
 
     sections = _build_five_sections(spec)
     md_text = _render_markdown(spec, sections, archived_figures, archived_tables)
     html_text = _render_html(spec, sections, archived_figures, archived_tables)
 
-    report_md = out_dir / "report.md"
-    report_html = out_dir / "report.html"
-    report_md.write_text(md_text, encoding="utf-8")
-    report_html.write_text(html_text, encoding="utf-8")
+    _write_text_utf8(report_md, md_text, label=report_md.name)
+    _write_text_utf8(report_html, html_text, label=report_html.name)
 
     summary = {
         "ok": True,
@@ -1131,13 +1214,13 @@ def cmd_report(args: argparse.Namespace) -> int:
             "report_md": str(report_md),
             "report_html": str(report_html),
             "audit_bundle": str(bundle_dir),
-            "agent_summary": str(out_dir / "report_agent_summary.json"),
+            "agent_summary": str(summary_path),
         },
     }
-    summary_path = out_dir / "report_agent_summary.json"
-    summary_path.write_text(
-        redact_text(json.dumps(redact_obj(summary), ensure_ascii=False, indent=2)) + "\n",
-        encoding="utf-8",
+    _write_text_utf8(
+        summary_path,
+        json.dumps(redact_obj(summary), ensure_ascii=False, indent=2) + "\n",
+        label=summary_path.name,
     )
 
     plain = (

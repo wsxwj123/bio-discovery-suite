@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import urllib.error
 import urllib.parse
@@ -63,7 +64,7 @@ SENSITIVE_ENV_VARS: tuple[str, ...] = (
 )
 
 URL_QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&](?:api_key|apikey|email|token)=)[^&\s\"'<>]+"
+    r"(?i)([?&](?:api_key|apikey|email|token|access_token)=)[^&\s\"'<>]+"
 )
 
 PII_COLUMN_NAMES: frozenset[str] = frozenset(
@@ -141,10 +142,12 @@ STAGE_COLUMN_CANDIDATES: tuple[str, ...] = (
     "lesion_type",
 )
 
-GDC_STAT_PREFIX = "N_"
 GDC_STAT_ROWS: frozenset[str] = frozenset(
     {"N_unmapped", "N_multimapping", "N_noFeature", "N_ambiguous"}
 )
+CONTENT_RANGE_206_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+CONTENT_RANGE_416_RE = re.compile(r"^bytes\s+\*/(\d+)$", re.IGNORECASE)
+PERCENT_HEX_RE = re.compile(r"%[0-9A-F]{2}")
 
 
 # ---------------------------------------------------------------------------
@@ -172,16 +175,21 @@ class CohortError(Exception):
 
 
 def _collect_secret_literals() -> list[str]:
-    """收集当前进程敏感环境变量的原值及 URL 编码变体（按长度降序，防部分替换）。"""
+    """收集当前进程敏感环境变量的原值及大小写 URL 编码变体（按长度降序，防部分替换）。"""
     variants: set[str] = set()
     for var_name in SENSITIVE_ENV_VARS:
         raw = os.environ.get(var_name, "")
         if not raw or len(raw) < 3:
             continue
         variants.add(raw)
-        variants.add(urllib.parse.quote(raw, safe=""))
-        variants.add(urllib.parse.quote(raw))
-        variants.add(urllib.parse.quote_plus(raw))
+        for encoded in (
+            urllib.parse.quote(raw, safe=""),
+            urllib.parse.quote(raw),
+            urllib.parse.quote_plus(raw),
+        ):
+            variants.add(encoded)
+            variants.add(PERCENT_HEX_RE.sub(lambda m: m.group(0).lower(), encoded))
+            variants.add(encoded.lower())
     return sorted(variants, key=len, reverse=True)
 
 
@@ -373,15 +381,54 @@ def resolve_patient_id(
     return "", "missing", True
 
 
+def _normalize_darwin_system_alias(abs_path: Path) -> Path:
+    """在 macOS 上将系统自带根别名（/var、/tmp、/etc）映射到 /private/*，避免误杀合法路径。"""
+    if sys.platform != "darwin":
+        return abs_path
+    parts = abs_path.parts
+    if len(parts) >= 2 and parts[0] == "/" and parts[1] in {"var", "tmp", "etc"}:
+        return Path("/private", *parts[1:])
+    return abs_path
+
+
+def _assert_safe_write_target(path: Path, label: str, *, exit_code: int = EXIT_DATA) -> None:
+    """写入目标文件前逐级 lstat，拒绝覆盖任何已存在的符号链接或经符号链接目录写入。"""
+    abs_path = Path(os.path.normpath(os.path.abspath(str(path))))
+    check_path = _normalize_darwin_system_alias(abs_path)
+    anchor = Path(check_path.anchor)
+    cur = anchor
+    for part in check_path.parts[1:]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            break
+        except OSError:
+            break
+        if stat.S_ISLNK(st.st_mode):
+            raise CohortError(
+                exit_code=exit_code,
+                error_code="OUTPUT_SYMLINK_FORBIDDEN",
+                reason=f"安全门禁拦截了对符号链接（symlink）路径的写入操作：{label}（`{cur.name}`），防止覆写外部文件。",
+                suggestion="请移除目标路径及其父目录中的符号链接，改为真实常规目录后重试。",
+                details={"label": label, "symlink_segment": cur.name},
+            )
+
+
 def _write_json(path: Path, data: Any) -> None:
+    _assert_safe_write_target(path, path.name)
     path.parent.mkdir(parents=True, exist_ok=True)
     text = redact_text(json.dumps(redact_obj(data), ensure_ascii=False, indent=2))
-    path.write_text(text + "\n", encoding="utf-8")
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text + "\n")
 
 
 def _write_text(path: Path, content: str) -> None:
+    _assert_safe_write_target(path, path.name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(redact_text(content), encoding="utf-8")
+    normalized = redact_text(content).replace("\r\n", "\n")
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(normalized)
 
 
 # ---------------------------------------------------------------------------
@@ -537,7 +584,7 @@ def _load_screen_input(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
             with opener(path, "rt", encoding="utf-8-sig", errors="replace") as fh:
                 head_line = fh.readline()
             sep = "\t" if head_line.count("\t") > head_line.count(",") else ","
-        df = pd.read_csv(path, sep=sep, dtype=str, keep_default_na=False)
+        df = pd.read_csv(path, sep=sep, dtype=str, keep_default_na=False, encoding="utf-8-sig")
     except Exception as exc:
         raise CohortError(
             exit_code=EXIT_DATA,
@@ -567,10 +614,19 @@ def validate_and_normalize_url(raw_url: str) -> tuple[str, bool]:
     """校验下载/查询 URL 的协议与官方 6 元域名白名单。
 
     仅对 `ftp://ftp.ncbi.nlm.nih.gov/...` 自动升级为 HTTPS；
-    其他非 HTTPS、包含明文 userinfo 或不在白名单的域名一律以退出码 40 拦截。
+    其他非 HTTPS、包含控制字符/空白/明文凭据/非法端口或不在白名单的域名一律以退出码 40 拦截。
     返回 `(normalized_url, upgraded_from_ftp)`。
     """
-    url = raw_url.strip()
+    if not raw_url or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw_url):
+        raise CohortError(
+            exit_code=EXIT_NET,
+            error_code="INVALID_URL_CHARACTERS",
+            reason="下载地址包含非法换行符、空白字符或控制字符，存在请求头注入或解析绕过风险。",
+            suggestion="请清理链接中的换行符与空白字符，仅提供干净的官方 HTTPS 地址后重试。",
+            details={"url": redact_text(raw_url)},
+        )
+
+    url = raw_url
     parsed = urllib.parse.urlparse(url)
     scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").lower()
@@ -584,17 +640,36 @@ def validate_and_normalize_url(raw_url: str) -> tuple[str, bool]:
             details={"url": redact_text(url)},
         )
 
-    if parsed.username or parsed.password:
+    if "@" in parsed.netloc or parsed.username or parsed.password:
         raise CohortError(
             exit_code=EXIT_NET,
             error_code="URL_CREDENTIALS_FORBIDDEN",
-            reason="出于安全红线，禁止在下载链接中内嵌账号或密码凭据。",
-            suggestion="请移除链接中的用户名和密码段，使用匿名官方只读 HTTPS 地址重试。",
+            reason="出于安全红线，禁止在下载链接中内嵌账号、密码或 `@` 用户信息段。",
+            suggestion="请移除链接中的 `@` 及用户名/密码段，使用匿名官方只读 HTTPS 地址重试。",
             details={"host": host},
         )
 
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise CohortError(
+            exit_code=EXIT_NET,
+            error_code="INVALID_URL_PORT",
+            reason=f"下载地址中的端口号格式非法：{redact_text(str(exc))}",
+            suggestion="请使用标准官方 HTTPS 默认端口（443）或省略端口号后重试。",
+            details={"host": host},
+        ) from exc
+
     upgraded = False
     if scheme == "ftp" and host == "ftp.ncbi.nlm.nih.gov":
+        if port is not None:
+            raise CohortError(
+                exit_code=EXIT_NET,
+                error_code="UNSUPPORTED_URL_PORT",
+                reason=f"安全门禁拦截了非默认端口（{port}）的 FTP 下载地址。",
+                suggestion="请省略自定义端口号，使用官方默认地址后重试。",
+                details={"host": host, "port": port},
+            )
         upgraded = True
         parsed = parsed._replace(scheme="https")
         url = urllib.parse.urlunparse(parsed)
@@ -607,6 +682,15 @@ def validate_and_normalize_url(raw_url: str) -> tuple[str, bool]:
             reason=f"安全门禁拦截了非加密协议（{scheme or '未知'}）：仅允许通过 HTTPS 访问官方公开数据库（仅 ftp://ftp.ncbi.nlm.nih.gov 可自动升级为 HTTPS）。",
             suggestion="请将链接改为 https:// 协议并确认指向官方白名单域名后再试。",
             details={"scheme": scheme, "host": host},
+        )
+
+    if port not in (None, 443):
+        raise CohortError(
+            exit_code=EXIT_NET,
+            error_code="UNSUPPORTED_URL_PORT",
+            reason=f"安全门禁拦截了非常规 HTTPS 端口（{port}），仅允许默认端口 443。",
+            suggestion="请移除自定义端口号或改为标准 443 端口后重试。",
+            details={"host": host, "port": port},
         )
 
     if host not in ALLOWED_DOWNLOAD_HOSTS:
@@ -659,9 +743,10 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             validated_url = _strip_sensitive_query_params(validated_url)
         new_req = super().redirect_request(req, fp, code, msg, headers, validated_url)
         if new_req is not None:
-            for hdr in ("Authorization", "Cookie", "Proxy-Authorization"):
-                new_req.headers.pop(hdr, None)
-                new_req.unredirected_hdrs.pop(hdr, None)
+            sensitive_hdrs = {"authorization", "proxy-authorization", "cookie"}
+            for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                for key in [k for k in hdr_map if k.lower() in sensitive_hdrs]:
+                    hdr_map.pop(key, None)
         return new_req
 
 
@@ -958,7 +1043,8 @@ def cmd_screen(args: argparse.Namespace) -> int:
                 matrix_record_count += 1
                 base_dir = Path(r["_input_base_dir"]) if r.get("_input_base_dir") else None
                 norm_p = normalize_matrix_path(raw_mpath, base_dir=base_dir)
-                norm_key = str(norm_p)
+                norm_display = str(norm_p)
+                norm_key = os.path.normcase(norm_display)
                 if norm_key in seen_norm_paths:
                     dup_by_path += 1
                 else:
@@ -972,7 +1058,7 @@ def cmd_screen(args: argparse.Namespace) -> int:
                         seen_hashes[sha]["alias_samples"].append(sid)
                     else:
                         seen_hashes[sha] = {
-                            "matrix_path": norm_key,
+                            "matrix_path": norm_display,
                             "sha256": sha,
                             "patient_ids": [pid] if pid else [],
                             "alias_samples": [sid],
@@ -1201,6 +1287,8 @@ def _download_single_url(
     out_dir.mkdir(parents=True, exist_ok=True)
     final_path = out_dir / fname
     part_path = out_dir / f"{fname}.part"
+    _assert_safe_write_target(final_path, final_path.name)
+    _assert_safe_write_target(part_path, part_path.name)
 
     existing_size = 0
     if resume and part_path.is_file():
@@ -1221,6 +1309,19 @@ def _download_single_url(
             validate_and_normalize_url(final_resp_url)
 
             if status == 206 and resume and existing_size > 0:
+                cr_header = (resp.headers.get("Content-Range") or "").strip()
+                cr_match = CONTENT_RANGE_206_RE.match(cr_header)
+                if not cr_match or int(cr_match.group(1)) != existing_size:
+                    raise CohortError(
+                        exit_code=EXIT_NET,
+                        error_code="INVALID_CONTENT_RANGE",
+                        reason=(
+                            f"断点续传校验失败：服务器返回的 HTTP 206 `Content-Range`（`{cr_header or '缺失'}`）"
+                            f"与本地已下载偏移量（{existing_size} 字节）不一致，直接拼接会导致文件损坏。"
+                        ),
+                        suggestion=f"请删除未完成的临时文件 `{part_path.name}` 后重新发起完整下载。",
+                        details={"expected_start": existing_size, "content_range": cr_header},
+                    )
                 resumed_used = True
                 mode = "ab"
                 written = existing_size
@@ -1261,7 +1362,21 @@ def _download_single_url(
         raise
     except urllib.error.HTTPError as exc:
         if exc.code == 416 and resume and existing_size > 0 and part_path.is_file():
-            resumed_used = True
+            cr_header = (exc.headers.get("Content-Range") if exc.headers else "") or ""
+            cr_match = CONTENT_RANGE_416_RE.match(cr_header.strip())
+            if cr_match and int(cr_match.group(1)) == existing_size:
+                resumed_used = True
+            else:
+                raise CohortError(
+                    exit_code=EXIT_NET,
+                    error_code="DOWNLOAD_RANGE_MISMATCH",
+                    reason=(
+                        f"断点续传收到 HTTP 416，且服务器未确认本地 `.part` 大小（{existing_size} 字节）与远端总大小一致"
+                        f"（Content-Range: `{cr_header or '缺失'}`），已阻止把可能截断或过期的临时文件当成完整文件。"
+                    ),
+                    suggestion=f"请删除临时文件 `{part_path.name}` 后不带 `--resume` 重新下载。",
+                    details={"existing_size": existing_size, "content_range": cr_header},
+                ) from exc
         else:
             raise CohortError(
                 exit_code=EXIT_NET,
@@ -1436,6 +1551,7 @@ def cmd_template(args: argparse.Namespace) -> int:
             "当前队列临床字段完整无歧义，已按 `--only-if-ambiguous` 跳过生成 Excel 补表。",
         )
 
+    _assert_safe_write_target(out_path, out_path.name)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     wb = openpyxl.Workbook()
 
@@ -1561,7 +1677,7 @@ def _read_metadata_table(path: Path) -> pd.DataFrame:
         )
     sep = "\t" if path.suffix.lower() in {".tsv", ".tab"} else ","
     try:
-        df = pd.read_csv(path, sep=sep)
+        df = pd.read_csv(path, sep=sep, encoding="utf-8-sig")
     except Exception as exc:
         raise CohortError(
             exit_code=EXIT_DATA,
@@ -1602,13 +1718,19 @@ def _detect_col(df: pd.DataFrame, preferred: str | None, fallbacks: tuple[str, .
     return None
 
 
+def _is_stat_summary_gene(series: pd.Series) -> pd.Series:
+    """精确识别 GDC STAR-Counts 的 4 条统计杂行与 HTSeq `__*` 杂行，不误删以 `N_` 开头的合法基因。"""
+    s = series.astype(str).str.strip()
+    return s.isin(GDC_STAT_ROWS) | s.str.startswith("__")
+
+
 def _parse_single_gdc_star_file(
-    tsv_path: Path, value_col: str
+    tsv_path: Path, value_col: str, *, dup_agg: str = "sum"
 ) -> tuple[pd.Series, int]:
-    """解析单个 GDC STAR-Counts TSV 文件，跳过 `#` 注释行与 `N_*` 统计杂行。"""
+    """解析单个 GDC STAR-Counts TSV 文件，跳过 `#` 注释行与精确统计杂行。"""
     opener = gzip.open if tsv_path.suffix.lower() == ".gz" else open
     data_lines: list[str] = []
-    with opener(tsv_path, "rt", encoding="utf-8", errors="replace") as fh:
+    with opener(tsv_path, "rt", encoding="utf-8-sig", errors="replace") as fh:
         for line in fh:
             if line.startswith("#") or not line.strip():
                 continue
@@ -1631,7 +1753,7 @@ def _parse_single_gdc_star_file(
             details={"file": tsv_path.name, "requested_col": value_col},
         )
     id_col = "gene_id" if "gene_id" in df.columns else df.columns[0]
-    mask_stat = df[id_col].astype(str).str.startswith(GDC_STAT_PREFIX) | df[id_col].isin(GDC_STAT_ROWS)
+    mask_stat = _is_stat_summary_gene(df[id_col])
     skipped_stats = int(mask_stat.sum())
     df_genes = df.loc[~mask_stat].copy()
 
@@ -1644,9 +1766,12 @@ def _parse_single_gdc_star_file(
 
     vals = pd.to_numeric(df_genes[value_col], errors="coerce")
     series = pd.Series(vals.values, index=gene_keys.values)
-    # 若有同名基因重复，按索引汇总（counts 求和，标准化值取均值由上层决定；此处先保留精确数值）
+    # 重复基因名合并：原始计数求和，标准化表达值（TPM/FPKM）取均值
     if series.index.duplicated().any():
-        series = series.groupby(level=0).sum()
+        if dup_agg == "mean":
+            series = series.groupby(level=0).mean()
+        else:
+            series = series.groupby(level=0).sum()
     return series, skipped_stats
 
 
@@ -1708,6 +1833,7 @@ def _load_bulk_matrix(
 
         series_map: dict[str, pd.Series] = {}
         total_skipped_stats = 0
+        dup_agg = "sum" if purpose == "bulk_de" else "mean"
         for fp in tsv_files:
             sid = fname_to_sid.get(fp.name)
             if not sid:
@@ -1718,7 +1844,7 @@ def _load_bulk_matrix(
                         break
             if not sid:
                 sid = fp.name.split(".")[0]
-            s, n_skip = _parse_single_gdc_star_file(fp, target_col)
+            s, n_skip = _parse_single_gdc_star_file(fp, target_col, dup_agg=dup_agg)
             series_map[sid] = s
             total_skipped_stats += n_skip
 
@@ -1743,7 +1869,7 @@ def _load_bulk_matrix(
                         first_line = line
                         break
             sep = "\t" if first_line.count("\t") > first_line.count(",") else ","
-        df = pd.read_csv(matrix_path, sep=sep, comment="#")
+        df = pd.read_csv(matrix_path, sep=sep, comment="#", encoding="utf-8-sig")
     except Exception as exc:
         raise CohortError(
             exit_code=EXIT_DATA,
@@ -1761,7 +1887,7 @@ def _load_bulk_matrix(
         )
 
     gene_col = df.columns[0]
-    df = df.loc[~df[gene_col].astype(str).str.startswith(GDC_STAT_PREFIX)].copy()
+    df = df.loc[~_is_stat_summary_gene(df[gene_col])].copy()
     mat = df.set_index(gene_col)
     for col in mat.columns:
         mat[col] = pd.to_numeric(mat[col], errors="coerce")
@@ -1821,7 +1947,9 @@ def _qc_scrna(
             )
         if matrix_arg.is_file() and matrix_arg.suffix.lower() in {".csv", ".tsv"}:
             sep = "\t" if matrix_arg.suffix.lower() == ".tsv" else ","
-            cand = pd.read_csv(matrix_arg, sep=sep, dtype=str, keep_default_na=False)
+            cand = pd.read_csv(
+                matrix_arg, sep=sep, dtype=str, keep_default_na=False, encoding="utf-8-sig"
+            )
             if "matrix_path" in cand.columns:
                 manifest_df = cand
                 manifest_base = matrix_arg.parent
@@ -1848,19 +1976,20 @@ def _qc_scrna(
             if not raw_p:
                 continue
             norm_p = normalize_matrix_path(raw_p, base_dir=manifest_base)
-            key = str(norm_p)
+            norm_display = str(norm_p)
+            key = os.path.normcase(norm_display)
             if key in seen_paths:
                 dup_path += 1
                 continue
             if not norm_p.exists():
-                missing_paths.append(key)
+                missing_paths.append(norm_display)
                 continue
             sha = compute_path_content_sha256(norm_p)
             seen_paths[key] = sha
             if sha in seen_hashes:
                 dup_hash += 1
             else:
-                seen_hashes[sha] = {"matrix_path": key, "sha256": sha}
+                seen_hashes[sha] = {"matrix_path": norm_display, "sha256": sha}
 
         if missing_paths:
             raise CohortError(
@@ -2036,8 +2165,12 @@ def _qc_clinical_outcome(
                 details={"time_col": time_col, "negative_count": neg_count},
             )
 
-        events = _parse_binary_01_series(meta_df[event_col], event_col)
-        complete_mask = raw_time.notna() & meta_df[event_col].notna()
+        # 先整列核查事件编码合法性，防止脏编码混入
+        _parse_binary_01_series(meta_df[event_col], event_col)
+        event_non_empty = meta_df[event_col].notna() & (
+            meta_df[event_col].astype(str).str.strip() != ""
+        )
+        complete_mask = raw_time.notna() & event_non_empty
         n_complete = int(complete_mask.sum())
         if n_complete < 2:
             raise CohortError(
@@ -2047,8 +2180,9 @@ def _qc_clinical_outcome(
                 suggestion="请检查随访时间列与事件列的缺失情况，补齐临床信息后再试。",
             )
 
-        n_events = int(events.sum())
-        n_censored = int((events == 0).sum())
+        complete_events = _parse_binary_01_series(meta_df.loc[complete_mask, event_col], event_col)
+        n_events = int(complete_events.sum())
+        n_censored = int((complete_events == 0).sum())
         if n_events == 0:
             raise CohortError(
                 exit_code=EXIT_DATA,

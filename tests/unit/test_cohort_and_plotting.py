@@ -9,9 +9,12 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
+from email.message import Message
 from pathlib import Path
 from typing import Any
 
@@ -162,25 +165,40 @@ def test_url_whitelist_ftp_upgrade_and_redirect_stripping() -> None:
         u, up = cohort.validate_and_normalize_url(f"https://{host}/path/file.tsv")
         assert u == f"https://{host}/path/file.tsv" and up is False
 
-    # 拦截非白名单、HTTP、非 NCBI FTP、含 userinfo
+    # 拦截非白名单、HTTP、非 NCBI FTP、含 userinfo / @、控制字符、非法或非 443 端口
     bad_urls = [
         "https://evil.example.com/file.tsv",
         "https://eutils.ncbi.nlm.nih.gov.evil.com/file.tsv",
         "http://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
         "ftp://www.ebi.ac.uk/pub/file.tsv",
         "https://user:pass@ftp.ncbi.nlm.nih.gov/file.tsv",
+        "https://@ftp.ncbi.nlm.nih.gov/file.tsv",
+        "https://ftp.ncbi.nlm.nih.gov/file.tsv\r\nX-Injected: 1",
+        "https://ftp.ncbi.nlm.nih.gov/file with space.tsv",
+        "https://ftp.ncbi.nlm.nih.gov:8443/file.tsv",
+        "https://ftp.ncbi.nlm.nih.gov:abc/file.tsv",
+        "ftp://ftp.ncbi.nlm.nih.gov:2121/geo/file.tsv",
     ]
     for bad in bad_urls:
         with pytest.raises(cohort.CohortError) as ei:
             cohort.validate_and_normalize_url(bad)
         assert ei.value.exit_code == 40
 
-    # 重定向逐跳复检并剥离跨主机敏感头与凭据
+    # 显式 443 端口应放行
+    u443, _ = cohort.validate_and_normalize_url("https://api.gdc.cancer.gov:443/projects")
+    assert u443 == "https://api.gdc.cancer.gov:443/projects"
+
+    # 重定向逐跳复检并大小写不敏感剥离跨主机敏感头（含 Proxy-Authorization 与 unredirected_hdrs）
     handler = cohort.SafeRedirectHandler()
     orig_req = urllib.request.Request(
-        "https://eutils.ncbi.nlm.nih.gov/test?api_key=SECRET",
-        headers={"Authorization": "Bearer TOPSECRET", "Cookie": "sid=abc"},
+        "https://eutils.ncbi.nlm.nih.gov/test?api_key=SECRET&access_token=TOK",
+        headers={
+            "Authorization": "Bearer TOPSECRET",
+            "Proxy-Authorization": "Basic c2VjcmV0",
+            "Cookie": "sid=abc",
+        },
     )
+    orig_req.add_unredirected_header("Proxy-Authorization", "Basic dW5yZWRpcmVjdGVk")
     with pytest.raises(cohort.CohortError) as ei2:
         handler.redirect_request(orig_req, None, 302, "Found", {}, "https://evil.example.org/x")
     assert ei2.value.exit_code == 40
@@ -191,27 +209,39 @@ def test_url_whitelist_ftp_upgrade_and_redirect_stripping() -> None:
         302,
         "Found",
         {},
-        "https://ftp.ncbi.nlm.nih.gov/pub/data.tsv?api_key=LEAK&ok=1",
+        "https://ftp.ncbi.nlm.nih.gov/pub/data.tsv?api_key=LEAK&access_token=LEAK2&ok=1",
     )
     assert next_req is not None
     assert "api_key" not in next_req.full_url
-    assert "Authorization" not in next_req.headers
-    assert "Cookie" not in next_req.headers
+    assert "access_token" not in next_req.full_url
+    for hdr_map in (next_req.headers, next_req.unredirected_hdrs):
+        lower_keys = {k.lower() for k in hdr_map}
+        assert "authorization" not in lower_keys
+        assert "proxy-authorization" not in lower_keys
+        assert "cookie" not in lower_keys
 
 
 def test_download_streaming_resume_and_size_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """验证流式写 .part、HTTP 206 Range 断点续传与超 --max-download-gb 清理临时文件。"""
+    """验证流式写 .part、HTTP 206 Content-Range 校验、HTTP 416 严格校验与超限清理。"""
     part_file = tmp_path / "matrix.tsv.part"
     part_file.write_bytes(b"HEAD_")
 
     class _FakeResp:
-        def __init__(self, payload: bytes, status: int, url: str) -> None:
+        def __init__(
+            self,
+            payload: bytes,
+            status: int,
+            url: str,
+            content_range: str | None = None,
+        ) -> None:
             self._buf = io.BytesIO(payload)
             self.status = status
             self._url = url
-            self.headers = {"Content-Length": str(len(payload))}
+            self.headers: dict[str, str] = {"Content-Length": str(len(payload))}
+            if content_range is not None:
+                self.headers["Content-Range"] = content_range
 
         def read(self, size: int = -1) -> bytes:
             return self._buf.read(size)
@@ -227,12 +257,17 @@ def test_download_streaming_resume_and_size_limit(
 
     captured_range: list[str | None] = []
 
-    class _FakeOpener:
+    class _FakeOpener206Ok:
         def open(self, req: urllib.request.Request, timeout: int = 60) -> _FakeResp:
             captured_range.append(req.get_header("Range"))
-            return _FakeResp(b"TAIL_CONTENT", status=206, url=req.full_url)
+            return _FakeResp(
+                b"TAIL_CONTENT",
+                status=206,
+                url=req.full_url,
+                content_range="bytes 5-16/17",
+            )
 
-    monkeypatch.setattr(cohort, "_build_safe_opener", lambda: _FakeOpener())
+    monkeypatch.setattr(cohort, "_build_safe_opener", lambda: _FakeOpener206Ok())
 
     info = cohort._download_single_url(
         "https://ftp.ncbi.nlm.nih.gov/geo/matrix.tsv",
@@ -249,7 +284,77 @@ def test_download_streaming_resume_and_size_limit(
     assert final_path.read_bytes() == b"HEAD_TAIL_CONTENT"
     assert not part_file.exists()
 
+    # 206 Content-Range 起点不匹配 -> 返回 40 拦截
+    mismatch_part = tmp_path / "mismatch.tsv.part"
+    mismatch_part.write_bytes(b"HEAD_")
+
+    class _FakeOpener206Bad:
+        def open(self, req: urllib.request.Request, timeout: int = 60) -> _FakeResp:
+            return _FakeResp(
+                b"TAIL",
+                status=206,
+                url=req.full_url,
+                content_range="bytes 0-3/10",
+            )
+
+    monkeypatch.setattr(cohort, "_build_safe_opener", lambda: _FakeOpener206Bad())
+    with pytest.raises(cohort.CohortError) as ei_206:
+        cohort._download_single_url(
+            "https://ftp.ncbi.nlm.nih.gov/geo/mismatch.tsv",
+            tmp_path,
+            filename="mismatch.tsv",
+            max_bytes=1024,
+            resume=True,
+            idx=2,
+        )
+    assert ei_206.value.exit_code == 40
+    assert not (tmp_path / "mismatch.tsv").exists()
+
+    # 416 Content-Range: bytes */<exact_size> -> 放行视为已完整
+    done_part = tmp_path / "done416.tsv.part"
+    done_part.write_bytes(b"COMPLETE_DATA")
+
+    def _make_416_opener(cr_val: str | None) -> Any:
+        class _Opener416:
+            def open(self, req: urllib.request.Request, timeout: int = 60) -> Any:
+                hdrs = Message()
+                if cr_val is not None:
+                    hdrs["Content-Range"] = cr_val
+                raise urllib.error.HTTPError(req.full_url, 416, "Range Not Satisfiable", hdrs, None)
+
+        return _Opener416()
+
+    monkeypatch.setattr(cohort, "_build_safe_opener", lambda: _make_416_opener("bytes */13"))
+    info_416 = cohort._download_single_url(
+        "https://ftp.ncbi.nlm.nih.gov/geo/done416.tsv",
+        tmp_path,
+        filename="done416.tsv",
+        max_bytes=1024,
+        resume=True,
+        idx=3,
+    )
+    assert info_416["resumed"] is True
+    assert (tmp_path / "done416.tsv").read_bytes() == b"COMPLETE_DATA"
+
+    # 416 Content-Range 缺失或总大小不匹配 -> 拦截返回 40，严禁替换为目标文件
+    bad416_part = tmp_path / "bad416.tsv.part"
+    bad416_part.write_bytes(b"TRUNCATED")
+    monkeypatch.setattr(cohort, "_build_safe_opener", lambda: _make_416_opener("bytes */999"))
+    with pytest.raises(cohort.CohortError) as ei_416:
+        cohort._download_single_url(
+            "https://ftp.ncbi.nlm.nih.gov/geo/bad416.tsv",
+            tmp_path,
+            filename="bad416.tsv",
+            max_bytes=1024,
+            resume=True,
+            idx=4,
+        )
+    assert ei_416.value.exit_code == 40
+    assert not (tmp_path / "bad416.tsv").exists()
+    assert bad416_part.exists()
+
     # 超出大小上限时中止并清理 .part
+    monkeypatch.setattr(cohort, "_build_safe_opener", lambda: _FakeOpener206Ok())
     with pytest.raises(cohort.CohortError) as ei:
         cohort._download_single_url(
             "https://ftp.ncbi.nlm.nih.gov/geo/too_big.tsv",
@@ -257,7 +362,7 @@ def test_download_streaming_resume_and_size_limit(
             filename="too_big.tsv",
             max_bytes=4,
             resume=False,
-            idx=2,
+            idx=5,
         )
     assert ei.value.exit_code == 40
     assert not (tmp_path / "too_big.tsv.part").exists()
@@ -596,3 +701,283 @@ def test_plotting_report_blocks_directory_symlink_and_leaves_no_dirty_report(
     assert rc == 20
     assert not (out_dir / "report.md").exists()
     assert not (out_dir / "report.html").exists()
+
+
+# ---------------------------------------------------------------------------
+# 4. 本轮安全、跨平台、统计口径与延迟导入专项回归单测
+# ---------------------------------------------------------------------------
+
+
+def test_secret_redaction_lowercase_percent_and_access_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "KEY+A/B=C"
+    monkeypatch.setenv("NCBI_API_KEY", secret)
+    low_pct = urllib.parse.quote(secret, safe="").lower()  # key%2ba%2fb%3dc
+    mixed_low_pct = re.sub(
+        r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), urllib.parse.quote(secret, safe="")
+    )
+    sample = f"u1={low_pct} u2={mixed_low_pct} https://api.gdc.cancer.gov/x?access_token=MY_SECRET_TOK"
+    for mod in (cohort, plotting):
+        out = mod.redact_text(sample)
+        assert low_pct not in out
+        assert mixed_low_pct not in out
+        assert "MY_SECRET_TOK" not in out
+
+
+def test_plotting_report_lazy_matplotlib_and_no_import_during_report(tmp_path: Path) -> None:
+    """仅核心依赖环境（阻断 matplotlib 导入）运行 plotting.py report 仍成功。"""
+    meta_path = _create_valid_run(tmp_path / "run_lazy")
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "project_title": "延迟导入验证",
+                "research_question": "确认 report 无需导入 matplotlib",
+                "verdict": "exploratory",
+                "verdict_summary": "探索线索",
+                "confirmed_findings": [],
+                "exploratory_clues": ["线索 1"],
+                "negative_results": [],
+                "limitations_and_confounders": ["仅限单元测试"],
+                "wetlab_priorities": [],
+                "figure_notes": {"plot1": "测试图"},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_lazy"
+    driver = (
+        "import importlib.abc, sys\n"
+        "class _BlockMpl(importlib.abc.MetaPathFinder):\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        if fullname == 'matplotlib' or fullname.startswith('matplotlib.'):\n"
+        "            raise ModuleNotFoundError('blocked matplotlib')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _BlockMpl())\n"
+        "import importlib.util\n"
+        f"spec = importlib.util.spec_from_file_location('p', {str(SCRIPTS_DIR / 'plotting.py')!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "assert 'matplotlib' not in sys.modules\n"
+        f"rc = mod.main(['report', '--runs', {str(meta_path)!r}, '--summary-spec', {str(spec_path)!r}, '--output-dir', {str(out_dir)!r}, '--json'])\n"
+        "assert rc == 0 and 'matplotlib' not in sys.modules\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", driver], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stderr={proc.stderr} stdout={proc.stdout}"
+    # 确认输出使用纯 \n 换行
+    assert b"\r\n" not in (out_dir / "report.md").read_bytes()
+    assert b"\r\n" not in (out_dir / "report.html").read_bytes()
+
+
+def test_plotting_parent_symlink_and_write_target_symlink_blocked(tmp_path: Path) -> None:
+    """父目录 symlink（--summary-spec）与输出目标已存在 symlink（report.md）均被拦截且不覆写外部文件。"""
+    meta_path = _create_valid_run(tmp_path / "run_p")
+    real_spec_dir = tmp_path / "real_spec_dir"
+    real_spec_dir.mkdir()
+    real_spec = real_spec_dir / "spec.json"
+    real_spec.write_text(
+        json.dumps(
+            {
+                "project_title": "测试",
+                "research_question": "测试",
+                "verdict": "exploratory",
+                "verdict_summary": "探索",
+                "confirmed_findings": [],
+                "exploratory_clues": ["线索"],
+                "negative_results": [],
+                "limitations_and_confounders": ["局限"],
+                "wetlab_priorities": [],
+                "figure_notes": {},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 1) --summary-spec 所在父目录为 symlink -> 拦截返回 20
+    sym_spec_dir = tmp_path / "sym_spec_dir"
+    try:
+        os.symlink(real_spec_dir, sym_spec_dir)
+    except OSError:
+        pytest.skip("当前系统不允许创建符号链接")
+
+    rc_parent = plotting.main(
+        [
+            "report",
+            "--runs",
+            str(meta_path),
+            "--summary-spec",
+            str(sym_spec_dir / "spec.json"),
+            "--output-dir",
+            str(tmp_path / "out_parent_sym"),
+            "--json",
+        ]
+    )
+    assert rc_parent == 20
+
+    # 2) 输出目录已有 report.md 指向外部敏感文件 -> 拒绝覆写并返回 20
+    victim = tmp_path / "victim.txt"
+    victim.write_text("DO_NOT_OVERWRITE", encoding="utf-8")
+    out_write = tmp_path / "out_write_sym"
+    out_write.mkdir()
+    os.symlink(victim, out_write / "report.md")
+
+    rc_write = plotting.main(
+        [
+            "report",
+            "--runs",
+            str(meta_path),
+            "--summary-spec",
+            str(real_spec),
+            "--output-dir",
+            str(out_write),
+            "--json",
+        ]
+    )
+    assert rc_write == 20
+    assert victim.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE"
+
+
+def test_cohort_download_write_target_symlink_blocked(tmp_path: Path) -> None:
+    """cohort.py download 拒绝向已存在 symlink 的目标或 .part 文件写入。"""
+    victim = tmp_path / "outside_victim.dat"
+    victim.write_text("KEEP_INTACT", encoding="utf-8")
+    dl_dir = tmp_path / "dl"
+    dl_dir.mkdir()
+    try:
+        os.symlink(victim, dl_dir / "data.tsv.part")
+    except OSError:
+        pytest.skip("当前系统不允许创建符号链接")
+
+    with pytest.raises(cohort.CohortError) as ei:
+        cohort._download_single_url(
+            "https://ftp.ncbi.nlm.nih.gov/geo/data.tsv",
+            dl_dir,
+            filename="data.tsv",
+            max_bytes=1024,
+            resume=False,
+            idx=1,
+        )
+    assert ei.value.exit_code == 20
+    assert victim.read_text(encoding="utf-8") == "KEEP_INTACT"
+
+
+def test_plotting_same_run_id_prefix_and_redacted_manifest_sha256(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """多个同名 run_id 归档互不覆盖，且脱敏后 bundle_manifest.json SHA-256 与落盘文件严格一致。"""
+    monkeypatch.setenv("NCBI_API_KEY", "SECRET_IN_TABLE_999")
+    r1 = _create_valid_run(tmp_path / "r1")
+    r2 = _create_valid_run(tmp_path / "r2")
+    # 在 r1 底表中写入哨兵密钥，验证归档脱敏后 manifest 哈希按脱敏后的最终文件重算
+    (tmp_path / "r1/tables/res.csv").write_text(
+        "metric,value,note\nHR,1.85,key=SECRET_IN_TABLE_999\n", encoding="utf-8"
+    )
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "project_title": "双同名 run 归档与哈希一致测试",
+                "research_question": "校验 r01/r02 前缀与最终哈希",
+                "verdict": "confirmed",
+                "verdict_summary": "验证通过",
+                "confirmed_findings": ["HR=1.85"],
+                "exploratory_clues": [],
+                "negative_results": [],
+                "limitations_and_confounders": ["测试夹具"],
+                "wetlab_priorities": ["复核"],
+                "figure_notes": {},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_multi"
+    rc = plotting.main(
+        [
+            "report",
+            "--runs",
+            str(r1),
+            str(r2),
+            "--summary-spec",
+            str(spec_path),
+            "--output-dir",
+            str(out_dir),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    manifest = json.loads((out_dir / "audit_bundle/bundle_manifest.json").read_text(encoding="utf-8"))
+    assert len(manifest["tables"]) == 2
+    assert manifest["tables"][0]["bundle_name"].startswith("r01_")
+    assert manifest["tables"][1]["bundle_name"].startswith("r02_")
+    assert manifest["tables"][0]["bundle_name"] != manifest["tables"][1]["bundle_name"]
+    for t_entry in manifest["tables"]:
+        archived_file = out_dir / t_entry["rel_path"]
+        assert archived_file.is_file()
+        assert "SECRET_IN_TABLE_999" not in archived_file.read_text(encoding="utf-8")
+        assert t_entry["sha256"] == plotting._sha256_file(archived_file)
+
+
+def test_cohort_qc_complete_mask_epv_gdc_exact_filter_and_bulk_score_mean(tmp_path: Path) -> None:
+    """验证：① 临床 QC 仅在完整病例上计 n_events/EPV；② GDC 精确过滤不误杀 N_GENE1；③ bulk_score 重复基因取均值。"""
+    # 1) UTF-8 BOM CSV + 缺失时间的事件行不计入完整病例 n_events
+    clin_csv = tmp_path / "bom_clin.csv"
+    clin_lines = [
+        "patient_id,os_months,os_event",
+        "P1,12.0,1",
+        "P2,18.0,0",
+        "P3,,1",  # 缺少随访时间，不应计入 complete n_events
+        "P4,24.0, ",  # 空白事件，不应计入 complete
+    ]
+    clin_csv.write_bytes(("\ufeff" + "\n".join(clin_lines) + "\n").encode("utf-8"))
+    out_clin = tmp_path / "out_clin"
+    rc = cohort.main(
+        [
+            "qc",
+            "--purpose",
+            "clinical_outcome",
+            "--metadata",
+            str(clin_csv),
+            "--patient-col",
+            "patient_id",
+            "--endpoint-type",
+            "time_to_event",
+            "--time-col",
+            "os_months",
+            "--event-col",
+            "os_event",
+            "--output-dir",
+            str(out_clin),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    rep = json.loads((out_clin / "qc_report.json").read_text(encoding="utf-8"))
+    assert rep["complete_records"] == 2
+    assert rep["n_events"] == 1
+    assert rep["n_censored"] == 1
+    assert rep["max_covariates_epv10"] == 0
+
+    # 2) GDC 精确过滤（保留 N_CUSTOM1，跳过 N_unmapped 与 __no_feature）+ 重复基因 sum vs mean
+    tsv = tmp_path / "sample1.tsv"
+    tsv.write_text(
+        "# comment\n"
+        "gene_id\tgene_name\tunstranded\ttpm_unstranded\n"
+        "N_unmapped\t\t100\t0.0\n"
+        "__no_feature\t\t50\t0.0\n"
+        "N_CUSTOM1\tN_CUSTOM1\t20\t4.0\n"
+        "ENSG00000000001.1\tDUPG\t10\t2.0\n"
+        "ENSG00000000002.1\tDUPG\t30\t6.0\n",
+        encoding="utf-8",
+    )
+    s_de, n_skip_de = cohort._parse_single_gdc_star_file(tsv, "unstranded", dup_agg="sum")
+    assert n_skip_de == 2
+    assert "N_CUSTOM1" in s_de.index
+    assert s_de["DUPG"] == 40
+
+    s_score, _ = cohort._parse_single_gdc_star_file(tsv, "tpm_unstranded", dup_agg="mean")
+    assert "N_CUSTOM1" in s_score.index
+    assert s_score["DUPG"] == pytest.approx(4.0)
