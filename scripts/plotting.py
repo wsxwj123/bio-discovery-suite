@@ -71,7 +71,53 @@ SENSITIVE_ENV_VARS: tuple[str, ...] = (
 URL_QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:api_key|apikey|email|token|access_token)=)[^&\s\"'<>]+"
 )
+URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s\"'<>]+@")
 PERCENT_HEX_RE = re.compile(r"%[0-9A-F]{2}")
+
+INDIVIDUAL_TABLE_FILENAME_TOKENS: tuple[str, ...] = (
+    "patient_scores",
+    "clinical",
+    "metadata",
+)
+INDIVIDUAL_TABLE_COLUMN_NAMES: frozenset[str] = frozenset(
+    {
+        "patient_id",
+        "sample_id",
+        "patient_name",
+        "barcode",
+        "submitter_id",
+        "case_id",
+        "patient",
+        "donor_id",
+        "subject_id",
+        "gsm",
+        "geo_accession",
+        "sample",
+        "mrn",
+        "hospital_id",
+        "name",
+        "full_name",
+        "phone",
+        "mobile",
+        "email",
+        "address",
+        "id_card",
+        "ssn",
+        "dob",
+        "birth_date",
+        "姓名",
+        "患者姓名",
+        "身份证",
+        "手机号",
+        "电话",
+        "住址",
+        "住院号",
+        "病案号",
+    }
+)
+INDIVIDUAL_TABLE_PRIVACY_NOTE = (
+    "（含患者个体级明细，按隐私隔离规则仅离线归档于本地 audit_bundle/tables/，主报告不展示行级明细）"
+)
 
 ALLOWED_VERDICTS: frozenset[str] = frozenset({"confirmed", "exploratory", "negative_stop"})
 
@@ -201,12 +247,15 @@ def _collect_secret_literals() -> list[str]:
 
 
 def redact_text(text: str) -> str:
-    """对任意文本执行环境变量敏感值（含编码变体）与 URL query 凭据脱敏。"""
+    """对任意文本执行代理 URL 凭据、URL query 凭据与环境变量敏感值（含编码与大小写变体）脱敏。"""
     if not text:
         return text
-    cleaned = URL_QUERY_SECRET_RE.sub(r"\1[REDACTED]", text)
+    cleaned = URL_USERINFO_RE.sub(r"\1[REDACTED]@", text)
+    cleaned = URL_QUERY_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
     for secret in _collect_secret_literals():
-        if secret in cleaned:
+        if len(secret) >= 6:
+            cleaned = re.sub(re.escape(secret), "[REDACTED]", cleaned, flags=re.IGNORECASE)
+        elif secret in cleaned:
             cleaned = cleaned.replace(secret, "[REDACTED]")
     return cleaned
 
@@ -756,20 +805,30 @@ def _safe_copy_text_redacted(src: Path, dst: Path) -> None:
         shutil.copyfile(src, dst)
 
 
-def _preview_csv_table(path: Path, max_rows: int = 8) -> tuple[list[str], list[list[str]]]:
-    """读取统计底表前几行用于报告核对展示，不暴露异常。"""
+def _inspect_table_for_report(path: Path, max_rows: int = 8) -> dict[str, Any]:
+    """检测底表是否为患者个体级明细；个体级表仅统计行数禁止行级预览，汇总表返回前 max_rows 行。"""
     if path.suffix.lower() not in {".csv", ".tsv"}:
-        return [], []
+        return {"is_individual": False, "n_rows": None, "cols": [], "rows": []}
     sep = "\t" if path.suffix.lower() == ".tsv" else ","
+    name_lower = path.name.lower()
+    is_ind_by_name = any(tok in name_lower for tok in INDIVIDUAL_TABLE_FILENAME_TOKENS)
     try:
-        df = pd.read_csv(path, sep=sep, nrows=max_rows, encoding="utf-8-sig")
+        df_full = pd.read_csv(path, sep=sep, encoding="utf-8-sig")
     except Exception:
-        return [], []
-    cols = [redact_text(str(c)) for c in df.columns]
+        return {"is_individual": is_ind_by_name, "n_rows": None, "cols": [], "rows": []}
+
+    n_rows = int(len(df_full))
+    cols_lower = {str(c).strip().lower() for c in df_full.columns}
+    is_ind_by_col = bool(cols_lower & INDIVIDUAL_TABLE_COLUMN_NAMES)
+    if is_ind_by_name or is_ind_by_col:
+        return {"is_individual": True, "n_rows": n_rows, "cols": [], "rows": []}
+
+    head_df = df_full.head(max_rows)
+    cols = [redact_text(str(c)) for c in head_df.columns]
     rows: list[list[str]] = []
-    for _, row in df.iterrows():
+    for _, row in head_df.iterrows():
         rows.append([redact_text("" if pd.isna(v) else str(v)) for v in row.tolist()])
-    return cols, rows
+    return {"is_individual": False, "n_rows": n_rows, "cols": cols, "rows": rows}
 
 
 def _normalize_finding_entries(
@@ -1068,15 +1127,21 @@ def _render_markdown(
     lines.append("")
     for tbl in archived_tables:
         lines.append(f"### 底表 `{tbl['bundle_name']}`")
-        lines.append(f"- 归档路径：`{tbl['rel_path']}`（SHA-256：`{tbl['sha256'][:16]}...`）")
-        cols, rows = tbl["preview"]
-        if cols and rows:
-            lines.append("")
-            lines.append("| " + " | ".join(cols) + " |")
-            lines.append("| " + " | ".join(["---"] * len(cols)) + " |")
-            for r in rows:
-                safe_r = [c.replace("|", "\\|").replace("\n", " ") for c in r]
-                lines.append("| " + " | ".join(safe_r) + " |")
+        row_info = f" ｜ 记录行数：{tbl['n_rows']}" if tbl.get("n_rows") is not None else ""
+        lines.append(
+            f"- 归档路径：`{tbl['rel_path']}`{row_info}（SHA-256：`{tbl['sha256'][:16]}...`）"
+        )
+        if tbl.get("is_individual"):
+            lines.append(f"- {INDIVIDUAL_TABLE_PRIVACY_NOTE}")
+        else:
+            cols, rows = tbl["preview"]
+            if cols and rows:
+                lines.append("")
+                lines.append("| " + " | ".join(cols) + " |")
+                lines.append("| " + " | ".join(["---"] * len(cols)) + " |")
+                for r in rows:
+                    safe_r = [c.replace("|", "\\|").replace("\n", " ") for c in r]
+                    lines.append("| " + " | ".join(safe_r) + " |")
         lines.append("")
 
     lines.append("## 7. 复核底包与复现信息")
@@ -1171,28 +1236,32 @@ def _render_html(
 
     table_blocks: list[str] = []
     for tbl in archived_tables:
-        cols, rows = tbl["preview"]
-        if cols and rows:
-            th_html = "".join(f"<th>{_esc(c)}</th>" for c in cols)
-            tr_html = "\n".join(
-                "            <tr>" + "".join(f"<td>{_esc(cell)}</td>" for cell in r) + "</tr>"
-                for r in rows
-            )
-            tbl_html = (
-                f'        <div class="table-wrap">\n'
-                f"          <table>\n"
-                f"            <thead><tr>{th_html}</tr></thead>\n"
-                f"            <tbody>\n{tr_html}\n            </tbody>\n"
-                f"          </table>\n"
-                f"        </div>"
-            )
+        row_info = f" ｜ 记录行数：{tbl['n_rows']}" if tbl.get("n_rows") is not None else ""
+        if tbl.get("is_individual"):
+            tbl_html = f'        <p class="meta-line">{_esc(INDIVIDUAL_TABLE_PRIVACY_NOTE)}</p>'
         else:
-            tbl_html = '        <p class="meta-line">（该底表为非表格格式或预览略，请直接查阅归档文件。）</p>'
+            cols, rows = tbl["preview"]
+            if cols and rows:
+                th_html = "".join(f"<th>{_esc(c)}</th>" for c in cols)
+                tr_html = "\n".join(
+                    "            <tr>" + "".join(f"<td>{_esc(cell)}</td>" for cell in r) + "</tr>"
+                    for r in rows
+                )
+                tbl_html = (
+                    f'        <div class="table-wrap">\n'
+                    f"          <table>\n"
+                    f"            <thead><tr>{th_html}</tr></thead>\n"
+                    f"            <tbody>\n{tr_html}\n            </tbody>\n"
+                    f"          </table>\n"
+                    f"        </div>"
+                )
+            else:
+                tbl_html = '        <p class="meta-line">（该底表为非表格格式或预览略，请直接查阅归档文件。）</p>'
 
         table_blocks.append(
             f'      <div class="sub-block">\n'
             f"        <h3>{_esc(tbl['bundle_name'])}</h3>\n"
-            f'        <p class="meta-line">归档路径：{_esc(tbl["rel_path"])} ｜ SHA-256：{_esc(tbl["sha256"][:16])}...</p>\n'
+            f'        <p class="meta-line">归档路径：{_esc(tbl["rel_path"])}{_esc(row_info)} ｜ SHA-256：{_esc(tbl["sha256"][:16])}...</p>\n'
             f"{tbl_html}\n"
             f"      </div>"
         )
@@ -1458,6 +1527,12 @@ def cmd_report(args: argparse.Namespace) -> int:
             _safe_copy_text_redacted(src, dst)
             # 对最终脱敏落盘文件重算 SHA-256，确保 manifest 哈希与实际归档文件严格一致
             archived_sha = _sha256_file(dst)
+            table_info = _inspect_table_for_report(dst)
+            if table_info["is_individual"] and os.name == "posix":
+                try:
+                    os.chmod(dst, 0o600)
+                except OSError:
+                    pass
             archived_tables.append(
                 {
                     "run_id": r["run_id"],
@@ -1465,7 +1540,9 @@ def cmd_report(args: argparse.Namespace) -> int:
                     "rel_path": f"audit_bundle/tables/{dst_name}",
                     "size_bytes": dst.stat().st_size,
                     "sha256": archived_sha,
-                    "preview": _preview_csv_table(dst),
+                    "n_rows": table_info["n_rows"],
+                    "is_individual": table_info["is_individual"],
+                    "preview": (table_info["cols"], table_info["rows"]),
                 }
             )
 

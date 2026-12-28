@@ -66,6 +66,9 @@ SENSITIVE_ENV_VARS: tuple[str, ...] = (
 URL_QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:api_key|apikey|email|token|access_token)=)[^&\s\"'<>]+"
 )
+URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s\"'<>]+@")
+PURE_NUMBER_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$")
+SPREADSHEET_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
 
 PII_COLUMN_NAMES: frozenset[str] = frozenset(
     {
@@ -194,12 +197,15 @@ def _collect_secret_literals() -> list[str]:
 
 
 def redact_text(text: str) -> str:
-    """对任意文本执行环境变量敏感值（含编码变体）与 URL query 凭据全量脱敏。"""
+    """对任意文本执行代理 URL 凭据、URL query 凭据与环境变量敏感值（含编码与大小写变体）全量脱敏。"""
     if not text:
         return text
-    cleaned = URL_QUERY_SECRET_RE.sub(r"\1[REDACTED]", text)
+    cleaned = URL_USERINFO_RE.sub(r"\1[REDACTED]@", text)
+    cleaned = URL_QUERY_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
     for secret in _collect_secret_literals():
-        if secret in cleaned:
+        if len(secret) >= 6:
+            cleaned = re.sub(re.escape(secret), "[REDACTED]", cleaned, flags=re.IGNORECASE)
+        elif secret in cleaned:
             cleaned = cleaned.replace(secret, "[REDACTED]")
     return cleaned
 
@@ -290,15 +296,51 @@ def _sha256_file(path: Path) -> str:
 
 
 def compute_path_content_sha256(path: Path) -> str:
-    """计算单个文件或矩阵目录（如 10x 目录）的确定性内容 SHA-256。"""
-    if path.is_file():
-        return _sha256_file(path)
-    if path.is_dir():
-        h = hashlib.sha256()
-        files = sorted(
-            (p for p in path.rglob("*") if p.is_file() and not p.name.startswith(".")),
-            key=lambda p: p.relative_to(path).as_posix(),
+    """计算单个文件或矩阵目录（如 10x 目录）的确定性内容 SHA-256，严禁目录内含任何符号链接。"""
+    try:
+        root_st = os.lstat(path)
+    except OSError as exc:
+        raise FileNotFoundError(str(path)) from exc
+    if stat.S_ISLNK(root_st.st_mode):
+        raise CohortError(
+            exit_code=EXIT_DATA,
+            error_code="SYMLINK_FORBIDDEN",
+            reason=f"安全门禁拦截了符号链接矩阵路径：`{path.name}`，严禁跟随符号链接计算哈希或读取内容。",
+            suggestion="请将真实常规文件或目录放到合法位置并移除符号链接后重试。",
+            details={"path": path.name},
         )
+    if stat.S_ISREG(root_st.st_mode):
+        return _sha256_file(path)
+    if stat.S_ISDIR(root_st.st_mode):
+        h = hashlib.sha256()
+        files: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+            dp = Path(dirpath)
+            dirnames.sort()
+            filenames.sort()
+            for name in list(dirnames) + list(filenames):
+                entry = dp / name
+                try:
+                    entry_st = os.lstat(entry)
+                except OSError as exc:
+                    raise CohortError(
+                        exit_code=EXIT_DATA,
+                        error_code="MATRIX_ENTRY_UNREADABLE",
+                        reason=f"读取矩阵目录子项 `{name}` 状态失败：{exc}",
+                        suggestion="请检查目录权限与文件完整性后重试。",
+                    ) from exc
+                if stat.S_ISLNK(entry_st.st_mode):
+                    raise CohortError(
+                        exit_code=EXIT_DATA,
+                        error_code="SYMLINK_FORBIDDEN",
+                        reason=f"安全门禁拦截了矩阵目录内的符号链接子项：`{name}`，严禁遍历符号链接。",
+                        suggestion="请移除矩阵目录中的符号链接文件或子目录，使用真实常规文件后重试。",
+                        details={"symlink_entry": name},
+                    )
+            for fname in filenames:
+                if not fname.startswith("."):
+                    files.append(dp / fname)
+        files.sort(key=lambda p: p.relative_to(path).as_posix())
         for fp in files:
             rel = fp.relative_to(path).as_posix().encode("utf-8")
             h.update(rel)
@@ -317,6 +359,55 @@ def normalize_matrix_path(raw_path: str, base_dir: Path | None = None) -> Path:
     if not p.is_absolute() and base_dir is not None:
         p = base_dir / p
     return Path(os.path.normpath(os.path.abspath(str(p))))
+
+
+def _resolve_safe_matrix_path(raw_path: str, base_dir: Path | None = None) -> Path:
+    """校验清单 `matrix_path`：相对路径禁止越出清单目录子树，且全部路径逐级 lstat 拒 symlink。"""
+    stripped = raw_path.strip()
+    raw_p = Path(stripped)
+    norm_p = normalize_matrix_path(stripped, base_dir=base_dir)
+    if not raw_p.is_absolute() and base_dir is not None:
+        base_norm = _normalize_darwin_system_alias(
+            Path(os.path.normpath(os.path.abspath(str(base_dir))))
+        )
+        target_norm = _normalize_darwin_system_alias(norm_p)
+        if not target_norm.is_relative_to(base_norm):
+            raise CohortError(
+                exit_code=EXIT_DATA,
+                error_code="MATRIX_PATH_OUT_OF_BOUNDS",
+                reason=(
+                    f"安全门禁拦截了越界相对矩阵路径 `{stripped}`："
+                    "相对路径试图越出清单所在目录子树，存在目录穿越风险。"
+                ),
+                suggestion="请将矩阵文件置于清单所在目录或其子目录内，或显式检查清单中的 `matrix_path` 路径。",
+                details={"raw_path": stripped},
+            )
+    _assert_safe_input_path(norm_p, norm_p.name)
+    return norm_p
+
+
+def _sanitize_spreadsheet_text(val: str) -> str:
+    """中和 Excel 公式注入（CSV/XLSX injection）：非纯数字且（含前导空白/换行后）以危险字符开头时前缀单引号。"""
+    if not val:
+        return val
+    stripped_ws = val.lstrip(" \t\r\n")
+    starts_dangerous = val[0] in SPREADSHEET_FORMULA_PREFIXES or (
+        bool(stripped_ws) and stripped_ws[0] in SPREADSHEET_FORMULA_PREFIXES
+    )
+    if not starts_dangerous:
+        return val
+    if val[0] not in ("\t", "\r", "\n") and PURE_NUMBER_RE.match(val.strip()):
+        return val
+    return f"'{val}"
+
+
+def _tighten_posix_permissions(path: Path) -> None:
+    """在 POSIX 系统上将含样本/临床明细的本地产物收紧为仅属主可读写（0o600）。"""
+    if os.name == "posix":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
 
 
 def _is_missing_value(val: Any) -> bool:
@@ -1065,7 +1156,7 @@ def cmd_screen(args: argparse.Namespace) -> int:
             if raw_mpath:
                 matrix_record_count += 1
                 base_dir = Path(r["_input_base_dir"]) if r.get("_input_base_dir") else None
-                norm_p = normalize_matrix_path(raw_mpath, base_dir=base_dir)
+                norm_p = _resolve_safe_matrix_path(raw_mpath, base_dir=base_dir)
                 norm_display = str(norm_p)
                 norm_key = os.path.normcase(norm_display)
                 if norm_key in seen_norm_paths:
@@ -1266,7 +1357,9 @@ def cmd_screen(args: argparse.Namespace) -> int:
             )
         md_lines.append("")
 
-    _write_json(out_dir / "screening_result.json", screening_result)
+    screening_out = out_dir / "screening_result.json"
+    _write_json(screening_out, screening_result)
+    _tighten_posix_permissions(screening_out)
     _write_json(out_dir / "cohort_agent_summary.json", agent_summary)
     _write_text(out_dir / "cohort_screening_report.md", "\n".join(md_lines) + "\n")
 
@@ -1501,13 +1594,34 @@ def cmd_download(args: argparse.Namespace) -> int:
         else None
     )
     out_dir = Path(args.output_dir)
+    used_names: set[str] = set()
     items: list[dict[str, Any]] = []
     for idx, (raw_url, fname) in enumerate(url_specs, 1):
+        norm_url, _ = validate_and_normalize_url(raw_url)
+        resolved_fname = Path(fname).name if fname else _derive_safe_filename(norm_url, idx)
+        if not resolved_fname or resolved_fname in {".", ".."}:
+            resolved_fname = f"download_{idx:03d}.dat"
+        if os.path.normcase(resolved_fname) in used_names:
+            p_obj = Path(resolved_fname)
+            suffixes = p_obj.suffixes
+            if len(suffixes) >= 2 and suffixes[-1].lower() == ".gz":
+                ext = "".join(suffixes[-2:])
+                stem = resolved_fname[: -len(ext)]
+            else:
+                ext = p_obj.suffix
+                stem = p_obj.stem
+            candidate = f"{stem}_{idx:02d}{ext}"
+            extra = idx
+            while os.path.normcase(candidate) in used_names:
+                extra += 1
+                candidate = f"{stem}_{extra:02d}{ext}"
+            resolved_fname = candidate
+        used_names.add(os.path.normcase(resolved_fname))
         items.append(
             _download_single_url(
                 raw_url,
                 out_dir,
-                filename=fname,
+                filename=resolved_fname,
                 max_bytes=max_bytes,
                 resume=bool(args.resume),
                 idx=idx,
@@ -1650,18 +1764,24 @@ def cmd_template(args: argparse.Namespace) -> int:
         for item in ambiguities:
             raw_val = _clean_str(item.get("raw_value"))
             row_vals = [
-                redact_text(_clean_str(item.get("cohort_id"))),
-                redact_text(_clean_str(item.get("sample_id"))),
-                redact_text(_clean_str(item.get("patient_id"))),
-                redact_text(_clean_str(item.get("field"))),
-                issue_label_map.get(str(item.get("issue_type", "")), str(item.get("issue_type", ""))),
-                redact_text(raw_val) if raw_val else None,  # 缺失值严格留空
-                redact_text(_clean_str(item.get("source"))),
+                _sanitize_spreadsheet_text(redact_text(_clean_str(item.get("cohort_id")))),
+                _sanitize_spreadsheet_text(redact_text(_clean_str(item.get("sample_id")))),
+                _sanitize_spreadsheet_text(redact_text(_clean_str(item.get("patient_id")))),
+                _sanitize_spreadsheet_text(redact_text(_clean_str(item.get("field")))),
+                _sanitize_spreadsheet_text(
+                    issue_label_map.get(str(item.get("issue_type", "")), str(item.get("issue_type", "")))
+                ),
+                _sanitize_spreadsheet_text(redact_text(raw_val)) if raw_val else None,  # 缺失值严格留空
+                _sanitize_spreadsheet_text(redact_text(_clean_str(item.get("source")))),
                 None,  # 人工核对后确认值：严格留空，严禁 AI 猜填
-                redact_text(_clean_str(item.get("note"))),
+                _sanitize_spreadsheet_text(redact_text(_clean_str(item.get("note")))),
             ]
             ws_data.append(row_vals)
             cur_row = ws_data.max_row
+            for col_idx in range(1, len(row_vals) + 1):
+                cell = ws_data.cell(row=cur_row, column=col_idx)
+                if isinstance(cell.value, str):
+                    cell.data_type = "s"
             ws_data.cell(row=cur_row, column=8).fill = blank_fill
     else:
         # 非 --only-if-ambiguous 模式下生成空白核对框架行
@@ -1678,6 +1798,7 @@ def cmd_template(args: argparse.Namespace) -> int:
     ws_data.freeze_panes = "A2"
 
     wb.save(out_path)
+    _tighten_posix_permissions(out_path)
 
     # 严格隐私保护：stdout 仅含汇总计数，不含任何样本编号或患者姓名
     payload = {
@@ -1833,13 +1954,31 @@ def _load_bulk_matrix(
         )
 
     if matrix_path.is_dir():
-        tsv_files = sorted(
-            p
-            for p in matrix_path.iterdir()
-            if p.is_file()
-            and not p.name.startswith(".")
-            and p.suffix.lower() in {".tsv", ".txt", ".gz"}
-        )
+        tsv_files: list[Path] = []
+        for p in sorted(matrix_path.iterdir()):
+            try:
+                p_st = os.lstat(p)
+            except OSError as exc:
+                raise CohortError(
+                    exit_code=EXIT_DATA,
+                    error_code="MATRIX_ENTRY_UNREADABLE",
+                    reason=f"读取目录子项 `{p.name}` 状态失败：{exc}",
+                    suggestion="请检查 GDC 目录文件权限后重试。",
+                ) from exc
+            if stat.S_ISLNK(p_st.st_mode):
+                raise CohortError(
+                    exit_code=EXIT_DATA,
+                    error_code="SYMLINK_FORBIDDEN",
+                    reason=f"安全门禁拦截了 GDC 表达矩阵目录中的符号链接子项：`{p.name}`，严禁跟随符号链接读取外部文件。",
+                    suggestion="请移除目录中的符号链接，改为真实常规 TSV 文件后重试。",
+                    details={"symlink_entry": p.name},
+                )
+            if (
+                stat.S_ISREG(p_st.st_mode)
+                and not p.name.startswith(".")
+                and p.suffix.lower() in {".tsv", ".txt", ".gz"}
+            ):
+                tsv_files.append(p)
         if not tsv_files:
             raise CohortError(
                 exit_code=EXIT_DATA,
@@ -2014,7 +2153,7 @@ def _qc_scrna(
                 patients.add(pid)
             if not raw_p:
                 continue
-            norm_p = normalize_matrix_path(raw_p, base_dir=manifest_base)
+            norm_p = _resolve_safe_matrix_path(raw_p, base_dir=manifest_base)
             norm_display = str(norm_p)
             key = os.path.normcase(norm_display)
             if key in seen_paths:

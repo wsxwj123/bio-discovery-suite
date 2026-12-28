@@ -1,0 +1,225 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feature/**"
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: macos-latest
+            python-version: "3.10"
+          - os: windows-latest
+            python-version: "3.10"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install package with analysis and dev dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[analysis,dev]"
+
+      - name: Lint with ruff
+        shell: bash
+        run: ruff check scripts/ tests/unit/
+
+      - name: Run unit and acceptance tests
+        shell: bash
+        env:
+          MPLBACKEND: Agg
+          PYTHONUTF8: "1"
+        run: pytest tests/unit tests/acceptance -q
+
+      - name: Audit full dependency tree for GPL/AGPL copyleft packages
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python - <<'EOF'
+          import importlib.metadata as md
+          import re
+          import sys
+
+          BLOCKED_PACKAGES = {
+              "leidenalg",
+              "python-igraph",
+              "igraph",
+              "liana",
+              "decoupler",
+              "infercnvpy",
+              "bioservices",
+              "rpy2",
+          }
+
+          STRONG_COPYLEFT_RE = re.compile(
+              r"(?<![A-Z0-9])A?GPL(?:[-_ ]?[0-9.]+)?(?![A-Z0-9])"
+              r"|GNU\s+(?:AFFERO\s+)?GENERAL\s+PUBLIC\s+LICENSE",
+              re.IGNORECASE,
+          )
+          PERMISSIVE_OR_WEAK_TOKENS = (
+              "MIT",
+              "BSD",
+              "APACHE",
+              "PSF",
+              "PYTHON SOFTWARE FOUNDATION",
+              "MPL",
+              "MOZILLA PUBLIC LICENSE",
+              "ISC",
+              "ZLIB",
+              "UNLICENSE",
+              "CC0",
+              "HPND",
+          )
+
+          def normalize_name(name: str) -> str:
+              return re.sub(r"[-_.]+", "-", name.strip().lower())
+
+          def has_strong_copyleft_text(text: str) -> bool:
+              cleaned = re.sub(
+                  r"GNU\s+(?:LESSER|LIBRARY)\s+GENERAL\s+PUBLIC\s+LICENSE|\bLGPL(?:[-_ ]?[0-9.]+)?\b",
+                  "",
+                  text,
+                  flags=re.IGNORECASE,
+              )
+              return bool(STRONG_COPYLEFT_RE.search(cleaned))
+
+          def has_permissive_alternative(expr: str) -> bool:
+              if " OR " not in expr.upper():
+                  return False
+              parts = re.split(r"\s+OR\s+", expr, flags=re.IGNORECASE)
+              return any(
+                  not has_strong_copyleft_text(part)
+                  and any(tok in part.upper() for tok in PERMISSIVE_OR_WEAK_TOKENS)
+                  for part in parts
+              )
+
+          violations = []
+          checked = 0
+
+          for dist in sorted(
+              md.distributions(),
+              key=lambda d: normalize_name(d.metadata.get("Name") or ""),
+          ):
+              raw_name = dist.metadata.get("Name") or "<unknown>"
+              norm = normalize_name(raw_name)
+              checked += 1
+
+              if norm in BLOCKED_PACKAGES:
+                  violations.append(f"{raw_name}: forbidden copyleft package in blocklist")
+                  continue
+
+              lic_expr = (dist.metadata.get("License-Expression") or "").strip()
+              classifiers = [
+                  c for c in dist.metadata.get_all("Classifier", []) if "License" in c
+              ]
+              lic_field = (dist.metadata.get("License") or "").strip()
+
+              if lic_expr:
+                  if has_strong_copyleft_text(lic_expr) and not has_permissive_alternative(lic_expr):
+                      violations.append(f"{raw_name}: License-Expression={lic_expr!r}")
+                  continue
+
+              has_permissive_cls = any(
+                  any(tok in c.upper() for tok in PERMISSIVE_OR_WEAK_TOKENS)
+                  and not has_strong_copyleft_text(c)
+                  for c in classifiers
+              )
+              copyleft_cls = [c for c in classifiers if has_strong_copyleft_text(c)]
+              if copyleft_cls and not has_permissive_cls:
+                  violations.append(f"{raw_name}: Classifiers={copyleft_cls!r}")
+                  continue
+
+              if lic_field:
+                  # Packages like numpy/pandas/scipy embed third-party license notices in full License text
+                  # while declaring BSD in Classifiers; inspect header lines for classified permissive packages,
+                  # and inspect full License text when no permissive Classifier is declared.
+                  target_text = "\n".join(lic_field.splitlines()[:5]) if has_permissive_cls else lic_field
+                  if has_strong_copyleft_text(target_text) and not has_permissive_alternative(target_text):
+                      snippet = target_text.splitlines()[0][:100]
+                      violations.append(f"{raw_name}: License={snippet!r}")
+
+          print(f"Audited {checked} installed distributions for GPL/AGPL compliance.")
+          if violations:
+              print("Copyleft license violations detected:", file=sys.stderr)
+              for item in violations:
+                  print(f"  - {item}", file=sys.stderr)
+              sys.exit(1)
+          print("OK: Zero GPL/AGPL strong copyleft packages detected.")
+          EOF
+
+  dependency-audit:
+    name: Dependency security audit (ubuntu-latest / Python 3.11)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install package dependencies and pip-audit
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip setuptools
+          pip install -e ".[analysis]" "pip-audit>=2.7"
+
+      - name: Run pip-audit vulnerability scan
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          # Upstream pillow 13.0.0 (transitive dependency of matplotlib) currently has no fix
+          # released for CVE-2026-137940, and this project never parses untrusted external images.
+          # Re-evaluate and remove this single-ID ignore once upstream publishes a patched Pillow release.
+          for attempt in 1 2 3; do
+            set +e
+            output=$(pip-audit --progress-spinner off --ignore-vuln CVE-2026-137940 2>&1)
+            status=$?
+            set -e
+            echo "$output"
+            if [ "$status" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ] && ! echo "$output" | grep -qiE "Found [0-9]+ known vulnerabilit" && echo "$output" | grep -qiE "ConnectionError|ReadTimeout|SSLError|Temporary failure in name resolution|Max retries exceeded|ProxyError"; then
+              echo "Transient network error on attempt $attempt/3; retrying in 5s..."
+              sleep 5
+              continue
+            fi
+            exit "$status"
+          done

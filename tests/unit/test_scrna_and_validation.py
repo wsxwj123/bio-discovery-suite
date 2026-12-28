@@ -646,6 +646,9 @@ def test_validation_missing_endpoint_cols_and_continuous_downgrade(tmp_path: Pat
     res_df = pd.read_csv(out_c / "tables/validation_results.csv")
     assert list(res_df["model"]) == ["univariate_linear"]
     assert val_mod._strip_ensembl_version("ENSG00000123456.17") == "ENSG00000123456"
+    if os.name == "posix":
+        mode = (out_c / "tables/patient_scores.csv").stat().st_mode & 0o777
+        assert mode == 0o600, f"patient_scores.csv 在 POSIX 平台须为 0o600，实际为 {oct(mode)}"
 
 
 # ---------------------------------------------------------------------------
@@ -1048,4 +1051,274 @@ def test_validation_conflicting_patient_outcome_blocked_and_blank_first_row_fill
     assert val_mod._canonicalize_outcome_value("0.00") == "0"
     assert val_mod._canonicalize_outcome_value("1") == "1"
     assert val_mod._canonicalize_outcome_value("1.00") == "1"
+
+
+# ---------------------------------------------------------------------------
+# 四、安全审计加固单测：CSV 公式中和、全链路 symlink/越界防护、零个体隐私泄露与代理凭据脱敏
+# ---------------------------------------------------------------------------
+
+
+def test_csv_formula_injection_neutralization_preserves_numbers(tmp_path: Path) -> None:
+    """_write_csv 对公式文本前缀单引号中和，同时完整保留合法负数/正数字符串与浮点列。"""
+    df = pd.DataFrame(
+        {
+            "label": [
+                "=cmd|' /C calc'!A0",
+                "@SUM(A1:A2)",
+                '+HYPERLINK("http://evil.example")',
+                "=1+1",
+                "-1+1",
+                "\t=1+1",
+                "-1.23",
+                "+2.5",
+                "COL1A1",
+            ],
+            "num_val": [-1.23, 2.5, 0.0, 1.5, -0.004, 3.14, -9.9, 100.0, 42.0],
+            "=SUM(A1:A2)": [1] * 9,
+            "@evil_col": ["ok"] * 9,
+            "patient_id": [f"P{i}" for i in range(9)],
+        }
+    )
+
+    for idx, writer in enumerate((sc_mod._write_csv, val_mod._write_csv)):
+        out_csv = tmp_path / f"safe_{idx}.csv"
+        writer(out_csv, df)
+        reloaded = pd.read_csv(out_csv, dtype={"label": str})
+        assert reloaded.loc[0, "label"].startswith("'=cmd")
+        assert reloaded.loc[1, "label"] == "'@SUM(A1:A2)"
+        assert reloaded.loc[2, "label"].startswith("'+HYPERLINK")
+        assert reloaded.loc[3, "label"] == "'=1+1"
+        assert reloaded.loc[4, "label"] == "'-1+1"
+        assert reloaded.loc[5, "label"] == "'\t=1+1"
+        # 合法纯数值字符串与正常文本不得误伤
+        assert reloaded.loc[6, "label"] == "-1.23"
+        assert reloaded.loc[7, "label"] == "+2.5"
+        assert reloaded.loc[8, "label"] == "COL1A1"
+        assert np.allclose(reloaded["num_val"].values, df["num_val"].values)
+        # 恶意动态列名须被前缀单引号中和，正常列名不受影响
+        assert "'=SUM(A1:A2)" in reloaded.columns
+        assert "'@evil_col" in reloaded.columns
+        assert "patient_id" in reloaded.columns
+        assert "num_val" in reloaded.columns
+
+
+def test_singlecell_symlink_and_manifest_relative_traversal_blocked(tmp_path: Path) -> None:
+    """singlecell.py 全链路拦截输入/输出/10x 子文件 symlink 及清单相对路径越界（退出码 20）。"""
+    h5ad_path, meta_csv = _build_small_h5ad(tmp_path / "base.h5ad")
+
+    # 1) 输入 metadata 为 symlink -> 返回 20
+    sym_meta = tmp_path / "sym_meta.csv"
+    sym_meta.symlink_to(meta_csv)
+    p1 = _run_cli(
+        "singlecell.py",
+        ["run", "--input", str(h5ad_path), "--metadata", str(sym_meta), "--output-dir", str(tmp_path / "o1"), "--json"],
+    )
+    assert p1.returncode == 20
+    assert json.loads(p1.stdout)["error_code"] == "INPUT_SYMLINK_FORBIDDEN"
+
+    # 2) 输出目录为 symlink -> 返回 20
+    real_out = tmp_path / "real_out"
+    real_out.mkdir()
+    sym_out = tmp_path / "sym_out"
+    sym_out.symlink_to(real_out)
+    p2 = _run_cli(
+        "singlecell.py",
+        ["run", "--input", str(h5ad_path), "--metadata", str(meta_csv), "--output-dir", str(sym_out), "--json"],
+    )
+    assert p2.returncode == 20
+    assert json.loads(p2.stdout)["error_code"] == "OUTPUT_SYMLINK_FORBIDDEN"
+
+    # 3) 清单 matrix_path 相对路径越出清单所在目录子树 -> 返回 20
+    sub_dir = tmp_path / "manifest_zone"
+    sub_dir.mkdir()
+    manifest_trav = sub_dir / "manifest_samples.csv"
+    pd.DataFrame(
+        [{"matrix_id": "M_ESC", "matrix_path": "../base.h5ad", "patient_id": "P1"}]
+    ).to_csv(manifest_trav, index=False)
+    p3 = _run_cli(
+        "singlecell.py",
+        ["run", "--input", str(manifest_trav), "--metadata", str(meta_csv), "--output-dir", str(tmp_path / "o3"), "--json"],
+    )
+    assert p3.returncode == 20
+    assert json.loads(p3.stdout)["error_code"] == "MANIFEST_PATH_TRAVERSAL"
+
+    # 4) 10x 目录内子文件为 symlink -> 返回 20
+    rng = np.random.default_rng(10)
+    real_10x = _write_10x(tmp_path / "real_10x", rng.poisson(3, size=(12, 15)), [f"G{i}" for i in range(12)], [f"C{i}" for i in range(15)])
+    bad_10x = sub_dir / "bad_10x"
+    bad_10x.mkdir()
+    shutil.copyfile(real_10x / "features.tsv.gz", bad_10x / "features.tsv.gz")
+    shutil.copyfile(real_10x / "barcodes.tsv.gz", bad_10x / "barcodes.tsv.gz")
+    (bad_10x / "matrix.mtx.gz").symlink_to(real_10x / "matrix.mtx.gz")
+    manifest_sym_child = sub_dir / "manifest_sym_child.csv"
+    pd.DataFrame(
+        [{"matrix_id": "M_SYM", "matrix_path": "bad_10x", "patient_id": "P1"}]
+    ).to_csv(manifest_sym_child, index=False)
+    p4 = _run_cli(
+        "singlecell.py",
+        ["run", "--input", str(manifest_sym_child), "--metadata", str(meta_csv), "--output-dir", str(tmp_path / "o4"), "--json"],
+    )
+    assert p4.returncode == 20
+    assert json.loads(p4.stdout)["error_code"] == "INPUT_SYMLINK_FORBIDDEN"
+
+
+def test_validation_symlink_and_gdc_dir_child_symlink_blocked(tmp_path: Path) -> None:
+    """validation.py 拦截输入/输出 symlink 及 GDC 目录内的符号链接子文件（退出码 20）。"""
+    gdc_dir = tmp_path / "gdc_dir"
+    gdc_dir.mkdir()
+    real_tsv = tmp_path / "outside.tsv"
+    real_tsv.write_text("gene_id\tgene_name\ttpm_unstranded\nENSG00000000001\tG1\t10.0\n", encoding="utf-8")
+    (gdc_dir / "S1.tsv").symlink_to(real_tsv)
+
+    meta_csv = tmp_path / "meta.csv"
+    pd.DataFrame([{"sample_id": "S1", "patient_id": "P1", "y": 1.0}]).to_csv(meta_csv, index=False)
+    sig_json = tmp_path / "sig.json"
+    sig_json.write_text(json.dumps({"genes": ["G1", "G2", "G3", "G4", "G5"]}), encoding="utf-8")
+
+    # 1) GDC 目录内包含 symlink TSV -> 返回 20
+    p1 = _run_cli(
+        "validation.py",
+        [
+            "run", "--matrix", str(gdc_dir), "--metadata", str(meta_csv), "--signature", str(sig_json),
+            "--output-dir", str(tmp_path / "v_o1"), "--endpoint-type", "continuous", "--endpoint-name", "y",
+            "--value-col", "y", "--json",
+        ],
+    )
+    assert p1.returncode == 20
+    assert json.loads(p1.stdout)["error_code"] == "INPUT_SYMLINK_FORBIDDEN"
+
+    # 2) 输入 signature 为 symlink -> 返回 20
+    sym_sig = tmp_path / "sym_sig.json"
+    sym_sig.symlink_to(sig_json)
+    p2 = _run_cli(
+        "validation.py",
+        [
+            "run", "--matrix", str(real_tsv), "--metadata", str(meta_csv), "--signature", str(sym_sig),
+            "--output-dir", str(tmp_path / "v_o2"), "--endpoint-type", "continuous", "--endpoint-name", "y",
+            "--value-col", "y", "--json",
+        ],
+    )
+    assert p2.returncode == 20
+    assert json.loads(p2.stdout)["error_code"] == "INPUT_SYMLINK_FORBIDDEN"
+
+    # 3) 输出目录为 symlink -> 返回 20
+    real_out = tmp_path / "v_real_out"
+    real_out.mkdir()
+    sym_out = tmp_path / "v_sym_out"
+    sym_out.symlink_to(real_out)
+    p3 = _run_cli(
+        "validation.py",
+        [
+            "run", "--matrix", str(real_tsv), "--metadata", str(meta_csv), "--signature", str(sig_json),
+            "--output-dir", str(sym_out), "--endpoint-type", "continuous", "--endpoint-name", "y",
+            "--value-col", "y", "--json",
+        ],
+    )
+    assert p3.returncode == 20
+    assert json.loads(p3.stdout)["error_code"] == "OUTPUT_SYMLINK_FORBIDDEN"
+
+
+def test_privacy_no_patient_id_leak_and_proxy_cred_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """云端摘要 warnings 与冲突报错严禁泄露个体 patient_id 及临床原值，同时脱敏代理凭据与大小写变体。"""
+    # 1) 代理 URL 凭据与大小写不敏感敏感环境变量脱敏
+    monkeypatch.setenv("NCBI_API_KEY", "SecretKeyAbC12345")
+    sample_txt = "proxy=http://alice:TopPass99@127.0.0.1:7897 socks5://u:p@host:1080 key=secretkeyabc12345"
+    for redactor in (sc_mod.redact_text, val_mod.redact_text):
+        cleaned = redactor(sample_txt)
+        assert "alice" not in cleaned and "TopPass99" not in cleaned
+        assert "u:p@" not in cleaned
+        assert "secretkeyabc12345" not in cleaned.lower()
+        assert "http://[REDACTED]@127.0.0.1:7897" in cleaned
+        assert "socks5://[REDACTED]@host:1080" in cleaned
+
+    # 2) singlecell.py 同患者同组跨多批次警告严禁在 scrna_agent_summary.json 中暴露 patient_id
+    h5ad_path, meta_csv = _build_small_h5ad(tmp_path / "mb.h5ad")
+    adata = ad.read_h5ad(h5ad_path)
+    secret_pid = "PT_PRIVACY_SECRET_777"
+    adata.obs["patient_id"] = adata.obs["patient_id"].astype(str).replace({"P1": secret_pid})
+    p1_idx = adata.obs.index[adata.obs["patient_id"] == secret_pid]
+    adata.obs.loc[p1_idx[::2], "batch"] = "B1"
+    adata.obs.loc[p1_idx[1::2], "batch"] = "B2"
+    adata.write_h5ad(h5ad_path)
+    mdf = pd.read_csv(meta_csv)
+    mdf["patient_id"] = mdf["patient_id"].astype(str).replace({"P1": secret_pid})
+    mdf.to_csv(meta_csv, index=False)
+
+    out_sc = tmp_path / "out_sc_priv"
+    p_sc = _run_cli(
+        "singlecell.py",
+        [
+            "run", "--input", str(h5ad_path), "--metadata", str(meta_csv), "--output-dir", str(out_sc),
+            "--target-celltype", "Fibroblast", "--group-col", "group", "--control-group", "control",
+            "--case-group", "case", "--patient-col", "patient_id", "--batch-col", "batch",
+            "--min-cells-per-patient", "5", "--seed", "42", "--json",
+        ],
+    )
+    assert p_sc.returncode == 0, f"{p_sc.stdout}\n{p_sc.stderr}"
+    summary_text = (out_sc / "scrna_agent_summary.json").read_text("utf-8")
+    summary_obj = json.loads(summary_text)
+    assert any("共有 1 例患者" in w for w in summary_obj["warnings"])
+    assert secret_pid not in summary_text
+    assert secret_pid not in p_sc.stdout and secret_pid not in p_sc.stderr
+
+    # 3) validation.py 同患冲突报错（结局冲突 + 初诊事件冲突）严禁暴露 patient_id 与临床原值
+    rng = np.random.default_rng(707)
+    sig_genes = [f"SG{i:02d}" for i in range(1, 9)]
+    bg_genes = [f"BG{i:02d}" for i in range(1, 15)]
+    samples = [f"S{i:02d}" for i in range(1, 16)] + ["S01_DUP"]
+    mat = pd.DataFrame(rng.normal(6.0, 0.5, size=(len(sig_genes) + len(bg_genes), len(samples))), index=sig_genes + bg_genes, columns=samples)
+    mat.insert(0, "gene", mat.index)
+    mat_csv = tmp_path / "priv_mat.csv"
+    mat.to_csv(mat_csv, index=False)
+    sig_json = tmp_path / "priv_sig.json"
+    sig_json.write_text(json.dumps({"genes": sig_genes}), encoding="utf-8")
+
+    priv_pid = "PT_HOSPITAL_PRIVATE_888"
+    rows_c = [
+        {"sample_id": f"S{i:02d}", "patient_id": (priv_pid if i == 1 else f"P{i:02d}"), "stage": "primary", "sev": (12.345 if i == 1 else float(i))}
+        for i in range(1, 16)
+    ]
+    rows_c.append({"sample_id": "S01_DUP", "patient_id": priv_pid, "stage": "primary", "sev": 98.765})
+    meta_c = tmp_path / "priv_meta_c.csv"
+    pd.DataFrame(rows_c).to_csv(meta_c, index=False)
+
+    p_val_c = _run_cli(
+        "validation.py",
+        [
+            "run", "--matrix", str(mat_csv), "--metadata", str(meta_c), "--signature", str(sig_json),
+            "--output-dir", str(tmp_path / "out_priv_c"), "--endpoint-type", "continuous",
+            "--endpoint-name", "sev", "--value-col", "sev", "--json",
+        ],
+    )
+    assert p_val_c.returncode == 20
+    payload_c = json.loads(p_val_c.stdout)
+    assert payload_c["details"]["conflict_patient_count"] == 1
+    assert payload_c["details"]["column"] == "sev"
+    for leak_token in (priv_pid, "12.345", "98.765"):
+        assert leak_token not in p_val_c.stdout and leak_token not in p_val_c.stderr
+
+    rows_bm = [
+        {"sample_id": f"S{i:02d}", "patient_id": (priv_pid if i == 1 else f"P{i:02d}"), "stage": "primary", "ev": i % 2, "bm": "是" if i == 1 else "否"}
+        for i in range(1, 16)
+    ]
+    rows_bm.append({"sample_id": "S01_DUP", "patient_id": priv_pid, "stage": "primary", "ev": 1, "bm": "否"})
+    meta_bm = tmp_path / "priv_meta_bm.csv"
+    pd.DataFrame(rows_bm).to_csv(meta_bm, index=False)
+
+    p_val_bm = _run_cli(
+        "validation.py",
+        [
+            "run", "--matrix", str(mat_csv), "--metadata", str(meta_bm), "--signature", str(sig_json),
+            "--output-dir", str(tmp_path / "out_priv_bm"), "--endpoint-type", "binary",
+            "--endpoint-name", "ev", "--event-col", "ev", "--exclude-baseline-event-col", "bm", "--json",
+        ],
+    )
+    assert p_val_bm.returncode == 20
+    payload_bm = json.loads(p_val_bm.stdout)
+    assert payload_bm["details"]["conflict_patient_count"] == 1
+    assert payload_bm["details"]["column"] == "bm"
+    assert priv_pid not in p_val_bm.stdout and priv_pid not in p_val_bm.stderr
+
 

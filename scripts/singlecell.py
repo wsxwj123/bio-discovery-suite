@@ -23,7 +23,9 @@ import json
 import math
 import os
 import re
+import stat
 import sys
+import urllib.parse
 import warnings
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -56,11 +58,143 @@ from plotting import (  # noqa: E402
     EXIT_INTERNAL,
     EXIT_OK,
     HIGH_LOW_COLORS,
+    SENSITIVE_ENV_VARS,
+    PlottingError,
     apply_academic_style,
-    redact_obj,
-    redact_text,
     save_figure,
 )
+from plotting import redact_text as _base_redact_text  # noqa: E402
+
+PROXY_URL_CRED_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s\"'<>]+@")
+PERCENT_HEX_RE = re.compile(r"%[0-9A-Fa-f]{2}")
+CSV_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@")
+
+
+def _collect_extra_secret_variants() -> list[str]:
+    variants: set[str] = set()
+    for var_name in SENSITIVE_ENV_VARS:
+        raw = os.environ.get(var_name, "")
+        if not raw or len(raw) < 3:
+            continue
+        variants.add(raw)
+        for enc in (
+            urllib.parse.quote(raw, safe=""),
+            urllib.parse.quote(raw),
+            urllib.parse.quote_plus(raw),
+        ):
+            variants.add(enc)
+            variants.add(PERCENT_HEX_RE.sub(lambda m: m.group(0).lower(), enc))
+    return sorted(variants, key=len, reverse=True)
+
+
+def redact_text(text: str) -> str:
+    """脱敏代理 URL 凭据、查询参数密钥及敏感环境变量（含编码与大小写变体）。"""
+    if not text:
+        return text
+    cleaned = _base_redact_text(text)
+    cleaned = PROXY_URL_CRED_RE.sub(r"\1[REDACTED]@", cleaned)
+    for secret in _collect_extra_secret_variants():
+        if len(secret) >= 6:
+            cleaned = re.sub(re.escape(secret), "[REDACTED]", cleaned, flags=re.IGNORECASE)
+        elif secret in cleaned:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
+def redact_obj(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return redact_text(obj)
+    if isinstance(obj, dict):
+        return {redact_text(str(k)): redact_obj(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [redact_obj(x) for x in obj]
+    if isinstance(obj, tuple):
+        return [redact_obj(x) for x in obj]
+    if isinstance(obj, float) and (math.isnan(obj) or math.isinf(obj)):
+        return None
+    return obj
+
+
+def _neutralize_csv_cell(val: Any) -> Any:
+    """中和电子表格公式注入：非合法数值且以 =/+/-/@/\\t/\\r/\\n 开头的字符串加前缀单引号。"""
+    if not isinstance(val, str) or not val:
+        return val
+    if val[0] in ("\t", "\r", "\n"):
+        return "'" + val
+    stripped = val.lstrip(" \t\r\n")
+    if not stripped or stripped[0] not in CSV_FORMULA_PREFIXES:
+        return val
+    try:
+        num = float(stripped)
+        if math.isfinite(num):
+            return val
+    except ValueError:
+        pass
+    return "'" + val
+
+
+def _neutralize_csv_formula_df(df: pd.DataFrame) -> pd.DataFrame:
+    """对动态列名与字符串/对象列执行公式注入中和，保持数值列原始类型与精度不变。"""
+    out = df.copy()
+    for col in out.columns:
+        dtype = out[col].dtype
+        if pd.api.types.is_object_dtype(dtype) or pd.api.types.is_string_dtype(dtype) or isinstance(dtype, pd.CategoricalDtype):
+            out[col] = out[col].map(_neutralize_csv_cell)
+    out.columns = [_neutralize_csv_cell(c) if isinstance(c, str) else c for c in out.columns]
+    return out
+
+
+def _normalize_darwin_system_alias(abs_path: Path) -> Path:
+    """在 macOS 上将系统自带根别名（/var、/tmp、/etc）映射为 /private/*，避免误杀合法临时目录。"""
+    if sys.platform != "darwin":
+        return abs_path
+    parts = abs_path.parts
+    if len(parts) >= 2 and parts[0] == "/" and parts[1] in {"var", "tmp", "etc"}:
+        return Path("/private", *parts[1:])
+    return abs_path
+
+
+def _check_no_symlink_components(
+    path: Path,
+    label: str,
+    *,
+    must_exist: bool,
+    error_code: str,
+) -> None:
+    """逐级 os.lstat 检查路径及其父目录，严禁读取或写入任何符号链接（symlink）。"""
+    abs_path = Path(os.path.normpath(os.path.abspath(str(path))))
+    check_path = _normalize_darwin_system_alias(abs_path)
+    cur = Path(check_path.anchor)
+    for part in check_path.parts[1:]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError as exc:
+            if must_exist:
+                raise SingleCellError(
+                    exit_code=EXIT_DATA,
+                    error_code="INPUT_FILE_NOT_FOUND",
+                    reason=f"找不到所需的{label}文件或目录：{path.name}",
+                    suggestion=f"请核对{label}路径是否正确且目标存在后重试。",
+                    details={"label": label},
+                ) from exc
+            return
+        if stat.S_ISLNK(st.st_mode):
+            raise SingleCellError(
+                exit_code=EXIT_DATA,
+                error_code=error_code,
+                reason=f"安全门禁拦截了符号链接（symlink）路径：{label}（`{cur.name}`），严禁读取或覆写符号链接。",
+                suggestion="请移除路径及其父目录中的符号链接，改用真实常规文件或目录后重试。",
+                details={"label": label, "symlink_segment": cur.name},
+            )
+
+
+def _assert_safe_input_path(path: Path, label: str) -> None:
+    _check_no_symlink_components(path, label, must_exist=True, error_code="INPUT_SYMLINK_FORBIDDEN")
+
+
+def _assert_safe_write_target(path: Path, label: str) -> None:
+    _check_no_symlink_components(path, label, must_exist=False, error_code="OUTPUT_SYMLINK_FORBIDDEN")
 
 # ---------------------------------------------------------------------------
 # 常量与默认经典标志基因库（纯通用医学细胞大类，用户传 --markers-file 时以其为准）
@@ -165,15 +299,26 @@ def _sha256_file(path: Path) -> str:
 
 
 def compute_content_sha256(path: Path) -> str:
-    """计算单文件或 10x 目录（按相对路径排序子文件）的确定性内容 SHA-256。"""
+    """计算单文件或 10x 目录（按相对路径排序子文件）的确定性内容 SHA-256，严禁目录内含 symlink。"""
+    _assert_safe_input_path(path, f"矩阵内容（{path.name}）")
     if path.is_file():
         return _sha256_file(path)
     if path.is_dir():
         h = hashlib.sha256()
-        files = sorted(
-            (p for p in path.rglob("*") if p.is_file() and not p.name.startswith(".")),
+        all_entries = sorted(
+            (p for p in path.rglob("*") if not p.name.startswith(".")),
             key=lambda p: p.relative_to(path).as_posix(),
         )
+        for entry in all_entries:
+            if stat.S_ISLNK(os.lstat(entry).st_mode):
+                raise SingleCellError(
+                    exit_code=EXIT_DATA,
+                    error_code="INPUT_SYMLINK_FORBIDDEN",
+                    reason=f"安全门禁拦截了矩阵目录 `{path.name}` 内的符号链接子项 `{entry.name}`。",
+                    suggestion="请移除矩阵目录中的符号链接文件或子目录，使用真实常规文件后重试。",
+                    details={"dir": path.name, "symlink_entry": entry.name},
+                )
+        files = [p for p in all_entries if p.is_file()]
         for fp in files:
             h.update(fp.relative_to(path).as_posix().encode("utf-8"))
             h.update(b"\x00")
@@ -200,6 +345,7 @@ def _clean_str(val: Any) -> str:
 
 
 def _read_table(path: Path, label: str) -> pd.DataFrame:
+    _assert_safe_input_path(path, label)
     if not path.is_file():
         raise SingleCellError(
             exit_code=EXIT_DATA,
@@ -229,15 +375,18 @@ def _read_table(path: Path, label: str) -> pd.DataFrame:
 
 
 def _write_json(path: Path, obj: Any) -> None:
+    _assert_safe_write_target(path, path.name)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="\n") as fh:
         fh.write(redact_text(json.dumps(redact_obj(obj), ensure_ascii=False, indent=2)) + "\n")
 
 
 def _write_csv(path: Path, df: pd.DataFrame) -> None:
+    _assert_safe_write_target(path, path.name)
     path.parent.mkdir(parents=True, exist_ok=True)
+    safe_df = _neutralize_csv_formula_df(df)
     buf = io.StringIO()
-    df.to_csv(buf, index=False, lineterminator="\n")
+    safe_df.to_csv(buf, index=False, lineterminator="\n")
     with path.open("w", encoding="utf-8", newline="\n") as fh:
         fh.write(redact_text(buf.getvalue()))
 
@@ -250,8 +399,10 @@ def _write_csv(path: Path, df: pd.DataFrame) -> None:
 def _find_10x_file(dir_path: Path, candidates: tuple[str, ...]) -> Path | None:
     for name in candidates:
         p = dir_path / name
-        if p.is_file():
-            return p
+        if p.exists() or p.is_symlink():
+            _assert_safe_input_path(p, f"10x 数据文件（{name}）")
+            if p.is_file():
+                return p
     return None
 
 
@@ -357,14 +508,7 @@ def _load_inputs_with_dedup(
     pair_col: str | None,
 ) -> tuple[ad.AnnData, dict[str, Any], list[dict[str, str]]]:
     """加载单矩阵或多矩阵清单，强制执行路径 + SHA-256 双重去重并绑定患者元数据。"""
-    if not input_path.exists():
-        raise SingleCellError(
-            exit_code=EXIT_DATA,
-            error_code="INPUT_NOT_FOUND",
-            reason=f"找不到单细胞输入文件或目录：{input_path}",
-            suggestion="请检查 `--input` 路径是否正确后重试。",
-            details={"path": str(input_path)},
-        )
+    _assert_safe_input_path(input_path, "单细胞输入")
 
     input_hashes: list[dict[str, str]] = []
     # 构建 metadata 按 patient_id 索引的辅助映射
@@ -427,7 +571,25 @@ def _load_inputs_with_dedup(
                     reason="多矩阵清单中存在 `matrix_id`、`matrix_path` 或 `patient_id` 为空的行。",
                     suggestion="请补齐每行必填标识或删除空白行后重试。",
                 )
+            raw_path_obj = Path(raw_mp)
             norm_mp = normalize_path(raw_mp, input_path.parent)
+            if not raw_path_obj.is_absolute():
+                manifest_root = _normalize_darwin_system_alias(
+                    Path(os.path.normpath(os.path.abspath(str(input_path.parent))))
+                )
+                norm_check = _normalize_darwin_system_alias(norm_mp)
+                if not norm_check.is_relative_to(manifest_root):
+                    raise SingleCellError(
+                        exit_code=EXIT_DATA,
+                        error_code="MANIFEST_PATH_TRAVERSAL",
+                        reason=(
+                            f"安全门禁拦截了清单中越界的相对路径（`{mid}` -> `{raw_mp}`）："
+                            "相对路径不得通过 `..` 逃逸出清单所在目录子树。"
+                        ),
+                        suggestion="请将矩阵文件放在清单所在目录或其子目录内，或使用明确授权的绝对常规路径后重试。",
+                        details={"matrix_id": mid},
+                    )
+            _assert_safe_input_path(norm_mp, f"清单矩阵 `{mid}`")
             if not norm_mp.exists():
                 raise SingleCellError(
                     exit_code=EXIT_DATA,
@@ -793,6 +955,7 @@ def _cluster_cells(
 def _load_markers_dict(markers_file: Path | None) -> dict[str, list[str]]:
     if markers_file is None:
         return dict(DEFAULT_CANONICAL_MARKERS)
+    _assert_safe_input_path(markers_file, "标志基因文件")
     if not markers_file.is_file():
         raise SingleCellError(
             exit_code=EXIT_DATA,
@@ -1162,6 +1325,7 @@ def _is_batch_completely_confounded(pb_meta: pd.DataFrame, group_col: str, batch
 
 
 def _parse_gmt(gmt_path: Path) -> dict[str, list[str]]:
+    _assert_safe_input_path(gmt_path, "离线通路基因集文件")
     if not gmt_path.is_file():
         raise SingleCellError(
             exit_code=EXIT_DATA,
@@ -1381,7 +1545,7 @@ def _run_pseudobulk_de(
     pb_rows: list[np.ndarray] = []
     pb_meta_rows: list[dict[str, Any]] = []
     patients_below_min = 0
-    multi_batch_in_same_group_patients: list[str] = []
+    multi_batch_patient_ids: set[str] = set()
 
     for pid in sorted(pd.unique(patients_arr).tolist()):
         p_mask = patients_arr == pid
@@ -1407,17 +1571,18 @@ def _run_pseudobulk_de(
                 b_series = sub.obs.loc[pg_mask, batch_col].astype(str).str.strip()
                 valid_b = sorted({b for b in b_series.tolist() if b and b.lower() not in {"na", "nan", "none"}})
                 if len(valid_b) > 1:
-                    multi_batch_in_same_group_patients.append(f"{pid}({g_val}: {'/'.join(valid_b)})")
+                    multi_batch_patient_ids.add(pid)
                 m_row[batch_col] = str(b_series.mode().iloc[0])
                 m_row["multi_batch_within_group"] = len(valid_b) > 1
             if pair_col and pair_col in sub.obs.columns:
                 m_row[pair_col] = str(sub.obs.loc[pg_mask, pair_col].astype(str).mode().iloc[0])
             pb_meta_rows.append(m_row)
 
-    if multi_batch_in_same_group_patients:
+    if multi_batch_patient_ids:
+        # 隐私保护：云端摘要 warnings 仅输出脱敏聚合计数，严禁包含任何个体 patient_id
         warnings_list.append(
-            "同患者同组跨多批次提醒：以下患者在同一分组内跨越多个测序批次（已标注主批次并聚合）："
-            + "、".join(multi_batch_in_same_group_patients[:10])
+            f"同患者同组跨多批次提醒：共有 {len(multi_batch_patient_ids)} 例患者在同一分组内跨越多个测序批次"
+            "（已标注主批次并聚合，完整样本对应关系请查阅本地输出目录底表）。"
         )
 
     pb_meta = pd.DataFrame(pb_meta_rows)
@@ -1867,18 +2032,27 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
     tables_dir = out_dir / "tables"
     figures_dir = out_dir / "figures"
 
+    # 前置安全门禁：所有输出目录与输入路径均执行逐级 lstat 拒绝 symlink
+    _assert_safe_write_target(out_dir, "输出目录（--output-dir）")
+    _assert_safe_write_target(tables_dir, "底表输出目录（tables）")
+    _assert_safe_write_target(figures_dir, "图表输出目录（figures）")
+    _assert_safe_input_path(input_path, "单细胞输入（--input）")
+    _assert_safe_input_path(meta_path, "患者/样本元数据（--metadata）")
+
     # 前置校验输入存在
     meta_df = _read_table(meta_path, "患者/样本元数据")
     markers_dict = _load_markers_dict(Path(args.markers_file) if args.markers_file else None)
     overrides = _load_annotation_overrides(Path(args.annotation_overrides) if args.annotation_overrides else None)
     gmt_path = Path(args.gmt) if args.gmt else None
-    if gmt_path is not None and not gmt_path.is_file():
-        raise SingleCellError(
-            exit_code=EXIT_DATA,
-            error_code="GMT_FILE_NOT_FOUND",
-            reason=f"找不到离线基因集文件：{gmt_path}",
-            suggestion="请核对 `--gmt` 路径是否正确后重试。",
-        )
+    if gmt_path is not None:
+        _assert_safe_input_path(gmt_path, "离线基因集文件（--gmt）")
+        if not gmt_path.is_file():
+            raise SingleCellError(
+                exit_code=EXIT_DATA,
+                error_code="GMT_FILE_NOT_FOUND",
+                reason=f"找不到离线基因集文件：{gmt_path}",
+                suggestion="请核对 `--gmt` 路径是否正确后重试。",
+            )
 
     # 1. 加载与双重去重
     adata, dedup_stats, input_hashes = _load_inputs_with_dedup(
@@ -2175,6 +2349,15 @@ def main(argv: list[str] | None = None) -> int:
         )
     except SingleCellError as exc:
         return _emit_error(exc, wants_json)
+    except PlottingError as exc:
+        err = SingleCellError(
+            exit_code=exc.exit_code,
+            error_code=exc.error_code,
+            reason=exc.reason,
+            suggestion=exc.suggestion,
+            details=exc.details,
+        )
+        return _emit_error(err, wants_json)
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else EXIT_OK
     except Exception as exc:

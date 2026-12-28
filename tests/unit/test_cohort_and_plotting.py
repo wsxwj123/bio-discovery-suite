@@ -1234,3 +1234,360 @@ def test_plotting_report_inline_figures_with_findings_and_invalid_ref_blocked(
     assert rc_bad == 20
     assert not (out_bad / "report.md").exists()
     assert not (out_bad / "report.html").exists()
+
+
+# ---------------------------------------------------------------------------
+# 5. 上线前安全审计修复专项单测
+# ---------------------------------------------------------------------------
+
+
+def test_excel_formula_injection_neutralization_and_blank_preserved(tmp_path: Path) -> None:
+    """中和 Excel 公式注入，保留纯数字与缺失留空 None，并校验字符串类型与 POSIX 0o600 权限。"""
+    assert cohort._sanitize_spreadsheet_text('=HYPERLINK("http://evil","x")').startswith("'")
+    assert cohort._sanitize_spreadsheet_text("+cmd|' /C calc'!A0").startswith("'")
+    assert cohort._sanitize_spreadsheet_text("@SUM(1+1)").startswith("'")
+    assert cohort._sanitize_spreadsheet_text("  =1+1").startswith("'")
+    assert cohort._sanitize_spreadsheet_text("\t=1+1").startswith("'")
+    assert cohort._sanitize_spreadsheet_text("\r-1").startswith("'")
+    assert cohort._sanitize_spreadsheet_text("\n=1+1").startswith("'")
+    assert cohort._sanitize_spreadsheet_text(" \n\t+cmd").startswith("'")
+    assert cohort._sanitize_spreadsheet_text("-1.23") == "-1.23"
+    assert cohort._sanitize_spreadsheet_text("+42.5") == "+42.5"
+    assert cohort._sanitize_spreadsheet_text("naive") == "naive"
+    assert cohort._sanitize_spreadsheet_text("") == ""
+
+    screening = {
+        "has_ambiguity": True,
+        "ambiguities": [
+            {
+                "cohort_id": "=C1",
+                "sample_id": "+S1",
+                "patient_id": "@P1",
+                "field": "treatment_status",
+                "issue_type": "conflict",
+                "raw_value": '=HYPERLINK("https://evil.example","click")',
+                "source": "TableS1",
+                "note": "-note",
+            },
+            {
+                "cohort_id": "C2",
+                "sample_id": "S2",
+                "patient_id": "P2",
+                "field": "os_months",
+                "issue_type": "missing",
+                "raw_value": "",
+                "source": "TableS1",
+                "note": "缺失留空测试",
+            },
+        ],
+    }
+    sc_path = tmp_path / "screening_result.json"
+    sc_path.write_text(json.dumps(screening, ensure_ascii=False), encoding="utf-8")
+    out_xlsx = tmp_path / "clinical_check.xlsx"
+    rc = cohort.main(
+        ["template", "--screening", str(sc_path), "--output", str(out_xlsx), "--only-if-ambiguous", "--json"]
+    )
+    assert rc == 0
+
+    wb = openpyxl.load_workbook(out_xlsx)
+    ws = wb["样本与临床信息核对表"]
+    assert ws.cell(row=2, column=1).value == "'=C1"
+    assert ws.cell(row=2, column=1).data_type == "s"
+    assert ws.cell(row=2, column=2).value == "'+S1"
+    assert ws.cell(row=2, column=3).value == "'@P1"
+    assert str(ws.cell(row=2, column=6).value).startswith("'=HYPERLINK(")
+    assert ws.cell(row=2, column=6).data_type == "s"
+    assert ws.cell(row=2, column=8).value is None
+    assert ws.cell(row=3, column=6).value is None
+    assert ws.cell(row=3, column=8).value is None
+
+    if os.name == "posix":
+        assert (os.stat(out_xlsx).st_mode & 0o777) == 0o600
+
+
+def test_matrix_path_relative_traversal_and_dir_symlink_blocked(tmp_path: Path) -> None:
+    """清单相对路径越界、矩阵目录内 symlink 子项与 GDC 目录内 symlink 均返回 20 拦截。"""
+    outside_mat = tmp_path / "outside.csv"
+    outside_mat.write_text("gene,c1\nG1,1\n", encoding="utf-8")
+
+    sub_dir = tmp_path / "manifest_dir"
+    sub_dir.mkdir()
+    manifest = sub_dir / "manifest.csv"
+    pd.DataFrame(
+        [
+            {
+                "cohort_id": "SC1",
+                "sample_id": "S1",
+                "patient_id": "P1",
+                "data_type": "scrna_counts",
+                "matrix_path": "../outside.csv",
+            }
+        ]
+    ).to_csv(manifest, index=False)
+
+    # 1) screen 相对 matrix_path 越界 -> 20
+    rc_screen = cohort.main(
+        ["screen", "--input", str(manifest), "--output-dir", str(tmp_path / "sc_out"), "--offline", "--json"]
+    )
+    assert rc_screen == 20
+
+    # 2) scrna qc 相对 matrix_path 越界 -> 20
+    rc_qc = cohort.main(
+        [
+            "qc",
+            "--purpose",
+            "scrna",
+            "--matrix",
+            str(manifest),
+            "--metadata",
+            str(manifest),
+            "--patient-col",
+            "patient_id",
+            "--output-dir",
+            str(tmp_path / "qc_out"),
+            "--json",
+        ]
+    )
+    assert rc_qc == 20
+
+    # 3) compute_path_content_sha256 遍历目录时发现 symlink 子项 -> 20 / SYMLINK_FORBIDDEN
+    mat_dir = tmp_path / "tenx_dir"
+    mat_dir.mkdir()
+    (mat_dir / "barcodes.tsv").write_text("C1\n", encoding="utf-8")
+    try:
+        os.symlink(outside_mat, mat_dir / "matrix.mtx")
+    except OSError:
+        pytest.skip("当前系统不允许创建符号链接")
+
+    with pytest.raises(cohort.CohortError) as ei_sha:
+        cohort.compute_path_content_sha256(mat_dir)
+    assert ei_sha.value.exit_code == 20
+    assert ei_sha.value.error_code == "SYMLINK_FORBIDDEN"
+
+    # 4) GDC 目录包含 symlink 子文件 -> 20 / SYMLINK_FORBIDDEN
+    gdc_dir = tmp_path / "gdc_sym"
+    gdc_dir.mkdir()
+    os.symlink(outside_mat, gdc_dir / "S1.tsv")
+    meta_csv = tmp_path / "gdc_meta.csv"
+    pd.DataFrame([{"sample_id": "S1", "patient_id": "P1", "file_name": "S1.tsv"}]).to_csv(
+        meta_csv, index=False
+    )
+    rc_gdc = cohort.main(
+        [
+            "qc",
+            "--purpose",
+            "bulk_de",
+            "--matrix",
+            str(gdc_dir),
+            "--metadata",
+            str(meta_csv),
+            "--sample-col",
+            "sample_id",
+            "--patient-col",
+            "patient_id",
+            "--output-dir",
+            str(tmp_path / "gdc_out"),
+            "--json",
+        ]
+    )
+    assert rc_gdc == 20
+
+
+def test_plotting_blocks_individual_level_table_preview_but_keeps_summary_table(
+    tmp_path: Path,
+) -> None:
+    """主报告禁止渲染患者个体级底表行明细，汇总级统计表正常预览。"""
+    run_dir = tmp_path / "run_priv"
+    (run_dir / "tables").mkdir(parents=True)
+    (run_dir / "figures").mkdir(parents=True)
+
+    pd.DataFrame([{"endpoint": "OS", "hr": 2.1, "fdr": 0.01}]).to_csv(
+        run_dir / "tables/validation_results.csv", index=False
+    )
+    pd.DataFrame(
+        [
+            {"patient_id": "PAT_SECRET_001", "score": 1.42, "os_months": 12.0},
+            {"patient_id": "PAT_SECRET_002", "score": -0.88, "os_months": 36.0},
+        ]
+    ).to_csv(run_dir / "tables/patient_scores.csv", index=False)
+    pd.DataFrame(
+        [{"sample_id": "SAMPLE_SECRET_999", "group": "case", "age": 16}]
+    ).to_csv(run_dir / "tables/custom_export.csv", index=False)
+    pd.DataFrame(
+        [{"case_id": "CASE_SECRET_777", "住院号": "HOSP_888", "value": 3.5}]
+    ).to_csv(run_dir / "tables/expanded_fields.csv", index=False)
+
+    img = Image.new("RGB", (600, 400), color=(240, 244, 248))
+    img.save(run_dir / "figures/km.png", format="PNG", dpi=(300, 300))
+    (run_dir / "figures/km.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"></svg>\n',
+        encoding="utf-8",
+    )
+    meta_path = run_dir / "run_meta.json"
+    meta_path.write_text(
+        json.dumps(
+            {
+                "run_id": "priv_run",
+                "tables": [
+                    "tables/validation_results.csv",
+                    "tables/patient_scores.csv",
+                    "tables/custom_export.csv",
+                    "tables/expanded_fields.csv",
+                ],
+                "figures": [{"id": "km", "png": "figures/km.png", "svg": "figures/km.svg"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "project_title": "个体明细隔离验证",
+                "research_question": "确认主报告不泄露个体行级表",
+                "verdict": "confirmed",
+                "verdict_summary": "汇总结果显著",
+                "confirmed_findings": ["HR=2.1"],
+                "exploratory_clues": [],
+                "negative_results": [],
+                "limitations_and_confounders": ["测试夹具"],
+                "wetlab_priorities": ["复核"],
+                "figure_notes": {"km": "生存曲线"},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_priv"
+    rc = plotting.main(
+        [
+            "report",
+            "--runs",
+            str(meta_path),
+            "--summary-spec",
+            str(spec_path),
+            "--output-dir",
+            str(out_dir),
+            "--json",
+        ]
+    )
+    assert rc == 0
+
+    md_text = (out_dir / "report.md").read_text(encoding="utf-8")
+    html_text = (out_dir / "report.html").read_text(encoding="utf-8")
+    for text in (md_text, html_text):
+        assert "PAT_SECRET_001" not in text
+        assert "PAT_SECRET_002" not in text
+        assert "SAMPLE_SECRET_999" not in text
+        assert "CASE_SECRET_777" not in text
+        assert "HOSP_888" not in text
+        assert "含患者个体级明细，按隐私隔离规则仅离线归档于本地 audit_bundle/tables/，主报告不展示行级明细" in text
+        # 汇总级统计表正常预览
+        assert "validation_results.csv" in text
+        assert "2.1" in text
+
+    # M1: POSIX 下个体级归档底表收紧为 0o600
+    if os.name == "posix":
+        manifest = json.loads((out_dir / "audit_bundle/bundle_manifest.json").read_text(encoding="utf-8"))
+        for entry in manifest["tables"]:
+            if entry["is_individual"]:
+                archived_p = out_dir / entry["rel_path"]
+                assert (os.stat(archived_p).st_mode & 0o777) == 0o600
+
+
+def test_proxy_userinfo_and_case_insensitive_secret_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """剥离代理 URL 用户凭据段，并对 >=6 字符敏感值执行大小写不敏感脱敏。"""
+    monkeypatch.setenv("NCBI_API_KEY", "AbCdEf123456")
+    raw_msg = (
+        "proxy=http://alice:p@ssword_no@127.0.0.1:7897 "
+        "socks=socks5h://proxy_user:topSecret@127.0.0.1:7897/path "
+        "key_lower=abcdef123456 key_upper=ABCDEF123456"
+    )
+    for mod in (cohort, plotting):
+        red = mod.redact_text(raw_msg)
+        assert "proxy_user:topSecret@" not in red
+        assert "socks5h://[REDACTED]@127.0.0.1:7897/path" in red
+        assert "alice:" not in red
+        assert "abcdef123456" not in red.lower()
+
+
+def test_download_duplicate_filenames_deduped_and_posix_screen_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """多 URL 同文件名自动附加序号防覆写；screen 产物 screening_result.json 收紧为 0o600。"""
+    written_names: list[str] = []
+
+    def _fake_dl(
+        raw_url: str,
+        out_dir: Path,
+        *,
+        filename: str | None,
+        max_bytes: int | None,
+        resume: bool,
+        idx: int,
+    ) -> dict[str, Any]:
+        assert filename is not None
+        written_names.append(filename)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        p = out_dir / filename
+        p.write_text(f"data_{idx}", encoding="utf-8")
+        return {
+            "url": raw_url,
+            "upgraded_from_ftp": False,
+            "local_path": str(p),
+            "size_bytes": p.stat().st_size,
+            "sha256": cohort._sha256_file(p),
+            "resumed": False,
+        }
+
+    monkeypatch.setattr(cohort, "_download_single_url", _fake_dl)
+    dl_out = tmp_path / "dl_dup"
+    rc = cohort.main(
+        [
+            "download",
+            "--url",
+            "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE1/matrix/counts.tsv.gz",
+            "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE2/matrix/counts.tsv.gz",
+            "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE3/matrix/counts.tsv.gz",
+            "--output-dir",
+            str(dl_out),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    assert written_names == ["counts.tsv.gz", "counts_02.tsv.gz", "counts_03.tsv.gz"]
+    assert len(set(written_names)) == 3
+
+    # S1: --urls-file 显式指定重复 filename 也强制去重防覆写
+    written_names.clear()
+    urls_json = tmp_path / "dup_explicit_urls.json"
+    urls_json.write_text(
+        json.dumps(
+            [
+                {"url": "https://ftp.ncbi.nlm.nih.gov/geo/a.tsv", "filename": "same.tsv"},
+                {"url": "https://ftp.ncbi.nlm.nih.gov/geo/b.tsv", "filename": "same.tsv"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    rc_explicit = cohort.main(
+        ["download", "--urls-file", str(urls_json), "--output-dir", str(tmp_path / "dl_exp"), "--json"]
+    )
+    assert rc_explicit == 0
+    assert written_names == ["same.tsv", "same_02.tsv"]
+
+    # 验证 screen 写出 screening_result.json 在 POSIX 下权限为 0o600
+    in_csv = tmp_path / "perm_in.csv"
+    pd.DataFrame(
+        [{"cohort_id": "C1", "sample_id": "S1", "patient_id": "P1", "data_type": "bulk_tpm"}]
+    ).to_csv(in_csv, index=False)
+    sc_out = tmp_path / "perm_screen"
+    rc_sc = cohort.main(
+        ["screen", "--input", str(in_csv), "--output-dir", str(sc_out), "--offline", "--json"]
+    )
+    assert rc_sc == 0
+    if os.name == "posix":
+        assert (os.stat(sc_out / "screening_result.json").st_mode & 0o777) == 0o600
