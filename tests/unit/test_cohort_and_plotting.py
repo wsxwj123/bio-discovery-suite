@@ -981,3 +981,173 @@ def test_cohort_qc_complete_mask_epv_gdc_exact_filter_and_bulk_score_mean(tmp_pa
     s_score, _ = cohort._parse_single_gdc_star_file(tsv, "tpm_unstranded", dup_agg="mean")
     assert "N_CUSTOM1" in s_score.index
     assert s_score["DUPG"] == pytest.approx(4.0)
+
+
+def test_output_parent_symlink_creates_zero_external_dirs_and_input_symlink_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--output-dir 父目录为 symlink 时零外部目录创建；输入路径 symlink 与 206/416 边界拦截。"""
+    external_root = tmp_path / "external_target"
+    external_root.mkdir()
+    sym_parent = tmp_path / "sym_out_parent"
+    try:
+        os.symlink(external_root, sym_parent)
+    except OSError:
+        pytest.skip("当前系统不允许创建符号链接")
+
+    # 1) cohort.py screen: --output-dir 位于 symlink 父目录下 -> 拒绝且外部不创建子目录
+    in_csv = tmp_path / "in.csv"
+    pd.DataFrame(
+        [{"cohort_id": "C1", "sample_id": "S1", "patient_id": "P1", "data_type": "bulk_tpm"}]
+    ).to_csv(in_csv, index=False)
+    rc_screen = cohort.main(
+        [
+            "screen",
+            "--input",
+            str(in_csv),
+            "--output-dir",
+            str(sym_parent / "should_not_exist_screen"),
+            "--offline",
+            "--json",
+        ]
+    )
+    assert rc_screen == 20
+    assert not (external_root / "should_not_exist_screen").exists()
+
+    # 2) cohort.py qc: --output-dir 位于 symlink 父目录下 -> 拒绝且外部不创建子目录
+    clin_csv = tmp_path / "clin.csv"
+    pd.DataFrame(
+        [{"patient_id": "P1", "os_months": 10.0, "os_event": 1}, {"patient_id": "P2", "os_months": 20.0, "os_event": 0}]
+    ).to_csv(clin_csv, index=False)
+    rc_qc = cohort.main(
+        [
+            "qc",
+            "--purpose",
+            "clinical_outcome",
+            "--metadata",
+            str(clin_csv),
+            "--patient-col",
+            "patient_id",
+            "--endpoint-type",
+            "time_to_event",
+            "--time-col",
+            "os_months",
+            "--event-col",
+            "os_event",
+            "--output-dir",
+            str(sym_parent / "should_not_exist_qc"),
+            "--json",
+        ]
+    )
+    assert rc_qc == 20
+    assert not (external_root / "should_not_exist_qc").exists()
+
+    # 3) cohort.py 输入路径为 symlink -> 返回 20 拦截
+    sym_input = tmp_path / "sym_in.csv"
+    os.symlink(in_csv, sym_input)
+    rc_sym_in = cohort.main(
+        [
+            "screen",
+            "--input",
+            str(sym_input),
+            "--output-dir",
+            str(tmp_path / "ok_out"),
+            "--offline",
+            "--json",
+        ]
+    )
+    assert rc_sym_in == 20
+
+    # 4) plotting.py report: --output-dir 父目录为 symlink -> 前置拦截且外部不建目录
+    meta_path = _create_valid_run(tmp_path / "run_sym_out")
+    spec_path = tmp_path / "spec_sym_out.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "project_title": "输出父目录 symlink 测试",
+                "research_question": "验证前置拦截",
+                "verdict": "exploratory",
+                "verdict_summary": "探索",
+                "confirmed_findings": [],
+                "exploratory_clues": ["线索"],
+                "negative_results": [],
+                "limitations_and_confounders": ["局限"],
+                "wetlab_priorities": [],
+                "figure_notes": {},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    rc_rep = plotting.main(
+        [
+            "report",
+            "--runs",
+            str(meta_path),
+            "--summary-spec",
+            str(spec_path),
+            "--output-dir",
+            str(sym_parent / "should_not_exist_report"),
+            "--json",
+        ]
+    )
+    assert rc_rep == 20
+    assert not (external_root / "should_not_exist_report").exists()
+
+    # 5) 206 end < start 与 416 existing_size > max_bytes 边界拦截
+    part_bad_end = tmp_path / "bad_end.tsv.part"
+    part_bad_end.write_bytes(b"12345")
+
+    class _Bad206Resp:
+        status = 206
+        headers = {"Content-Range": "bytes 5-3/10", "Content-Length": "2"}
+
+        def geturl(self) -> str:
+            return "https://ftp.ncbi.nlm.nih.gov/geo/bad_end.tsv"
+
+        def read(self, size: int = -1) -> bytes:
+            return b""
+
+        def __enter__(self) -> _Bad206Resp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    class _Bad206Opener:
+        def open(self, req: urllib.request.Request, timeout: int = 60) -> _Bad206Resp:
+            return _Bad206Resp()
+
+    monkeypatch.setattr(cohort, "_build_safe_opener", lambda: _Bad206Opener())
+    with pytest.raises(cohort.CohortError) as ei_end:
+        cohort._download_single_url(
+            "https://ftp.ncbi.nlm.nih.gov/geo/bad_end.tsv",
+            tmp_path,
+            filename="bad_end.tsv",
+            max_bytes=1024,
+            resume=True,
+            idx=1,
+        )
+    assert ei_end.value.exit_code == 40
+
+    part_big_416 = tmp_path / "big416.tsv.part"
+    part_big_416.write_bytes(b"0123456789")
+
+    class _Big416Opener:
+        def open(self, req: urllib.request.Request, timeout: int = 60) -> Any:
+            hdrs = Message()
+            hdrs["Content-Range"] = "bytes */10"
+            raise urllib.error.HTTPError(req.full_url, 416, "Range Not Satisfiable", hdrs, None)
+
+    monkeypatch.setattr(cohort, "_build_safe_opener", lambda: _Big416Opener())
+    with pytest.raises(cohort.CohortError) as ei_big416:
+        cohort._download_single_url(
+            "https://ftp.ncbi.nlm.nih.gov/geo/big416.tsv",
+            tmp_path,
+            filename="big416.tsv",
+            max_bytes=5,
+            resume=True,
+            idx=2,
+        )
+    assert ei_big416.value.exit_code == 40
+    assert not (tmp_path / "big416.tsv").exists()

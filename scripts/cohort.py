@@ -391,6 +391,27 @@ def _normalize_darwin_system_alias(abs_path: Path) -> Path:
     return abs_path
 
 
+def _assert_safe_input_path(path: Path, label: str, *, exit_code: int = EXIT_DATA) -> None:
+    """读取输入文件或目录前逐级 lstat，拒绝沿符号链接（symlink）读取外部文件。"""
+    abs_path = Path(os.path.normpath(os.path.abspath(str(path))))
+    check_path = _normalize_darwin_system_alias(abs_path)
+    cur = Path(check_path.anchor)
+    for part in check_path.parts[1:]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            break
+        if stat.S_ISLNK(st.st_mode):
+            raise CohortError(
+                exit_code=exit_code,
+                error_code="INPUT_SYMLINK_FORBIDDEN",
+                reason=f"安全门禁拦截了符号链接（symlink）输入路径：{label}（`{cur.name}`），严禁跟随符号链接读取外部数据。",
+                suggestion="请改用真实常规文件路径（不含符号链接目录或文件）后重试。",
+                details={"label": label, "symlink_segment": cur.name},
+            )
+
+
 def _assert_safe_write_target(path: Path, label: str, *, exit_code: int = EXIT_DATA) -> None:
     """写入目标文件前逐级 lstat，拒绝覆盖任何已存在的符号链接或经符号链接目录写入。"""
     abs_path = Path(os.path.normpath(os.path.abspath(str(path))))
@@ -527,6 +548,7 @@ def _parse_geo_series_matrix(path: Path) -> tuple[list[dict[str, Any]], list[str
 
 def _load_screen_input(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
     """读取单个离线筛选输入文件（JSON / CSV / TSV / GEO Series Matrix）。"""
+    _assert_safe_input_path(path, path.name)
     if not path.is_file():
         raise CohortError(
             exit_code=EXIT_DATA,
@@ -964,6 +986,7 @@ def cmd_screen(args: argparse.Namespace) -> int:
         )
 
     out_dir = Path(args.output_dir)
+    _assert_safe_write_target(out_dir, out_dir.name)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # 按 cohort_id 分组分析
@@ -1284,11 +1307,12 @@ def _download_single_url(
     if not fname or fname in {".", ".."}:
         fname = f"download_{idx:03d}.dat"
 
-    out_dir.mkdir(parents=True, exist_ok=True)
     final_path = out_dir / fname
     part_path = out_dir / f"{fname}.part"
+    _assert_safe_write_target(out_dir, out_dir.name)
     _assert_safe_write_target(final_path, final_path.name)
     _assert_safe_write_target(part_path, part_path.name)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     existing_size = 0
     if resume and part_path.is_file():
@@ -1311,13 +1335,15 @@ def _download_single_url(
             if status == 206 and resume and existing_size > 0:
                 cr_header = (resp.headers.get("Content-Range") or "").strip()
                 cr_match = CONTENT_RANGE_206_RE.match(cr_header)
-                if not cr_match or int(cr_match.group(1)) != existing_size:
+                cr_start = int(cr_match.group(1)) if cr_match else -1
+                cr_end = int(cr_match.group(2)) if cr_match else -1
+                if not cr_match or cr_start != existing_size or cr_end < cr_start:
                     raise CohortError(
                         exit_code=EXIT_NET,
                         error_code="INVALID_CONTENT_RANGE",
                         reason=(
                             f"断点续传校验失败：服务器返回的 HTTP 206 `Content-Range`（`{cr_header or '缺失'}`）"
-                            f"与本地已下载偏移量（{existing_size} 字节）不一致，直接拼接会导致文件损坏。"
+                            f"区间非法或与本地已下载偏移量（{existing_size} 字节）不一致，直接拼接会导致文件损坏。"
                         ),
                         suggestion=f"请删除未完成的临时文件 `{part_path.name}` 后重新发起完整下载。",
                         details={"expected_start": existing_size, "content_range": cr_header},
@@ -1365,6 +1391,14 @@ def _download_single_url(
             cr_header = (exc.headers.get("Content-Range") if exc.headers else "") or ""
             cr_match = CONTENT_RANGE_416_RE.match(cr_header.strip())
             if cr_match and int(cr_match.group(1)) == existing_size:
+                if max_bytes is not None and existing_size > max_bytes:
+                    raise CohortError(
+                        exit_code=EXIT_NET,
+                        error_code="DOWNLOAD_SIZE_EXCEEDED",
+                        reason=f"已存在的断点文件大小（{existing_size / (1024**3):.2f} GB）超过当前设定的下载上限。",
+                        suggestion="请确认目标文件是否符合预期，或调大 `--max-download-gb` 参数后重试。",
+                        details={"existing_size": existing_size, "max_bytes": max_bytes},
+                    ) from exc
                 resumed_used = True
             else:
                 raise CohortError(
@@ -1416,6 +1450,7 @@ def cmd_download(args: argparse.Namespace) -> int:
 
     if args.urls_file:
         uf = Path(args.urls_file)
+        _assert_safe_input_path(uf, uf.name)
         if not uf.is_file():
             raise CohortError(
                 exit_code=EXIT_ARG,
@@ -1504,6 +1539,7 @@ def cmd_download(args: argparse.Namespace) -> int:
 
 def cmd_template(args: argparse.Namespace) -> int:
     screening_path = Path(args.screening)
+    _assert_safe_input_path(screening_path, screening_path.name)
     if not screening_path.is_file():
         raise CohortError(
             exit_code=EXIT_DATA,
@@ -1667,6 +1703,7 @@ def cmd_template(args: argparse.Namespace) -> int:
 
 
 def _read_metadata_table(path: Path) -> pd.DataFrame:
+    _assert_safe_input_path(path, path.name)
     if not path.is_file():
         raise CohortError(
             exit_code=EXIT_DATA,
@@ -1785,6 +1822,7 @@ def _load_bulk_matrix(
     norm_col: str | None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """读取单文件表达矩阵或 GDC 多样本 STAR-Counts TSV 目录。"""
+    _assert_safe_input_path(matrix_path, matrix_path.name)
     if not matrix_path.exists():
         raise CohortError(
             exit_code=EXIT_DATA,
@@ -1938,6 +1976,7 @@ def _qc_scrna(
     manifest_base: Path | None = None
 
     if matrix_arg is not None:
+        _assert_safe_input_path(matrix_arg, matrix_arg.name)
         if not matrix_arg.exists():
             raise CohortError(
                 exit_code=EXIT_DATA,
@@ -2408,6 +2447,7 @@ def cmd_qc(args: argparse.Namespace) -> int:
             suggestion="请将 `--purpose` 设为 `scrna`、`bulk_de`、`bulk_score` 或 `clinical_outcome`。",
         )
 
+    _assert_safe_write_target(out_dir, out_dir.name)
     out_dir.mkdir(parents=True, exist_ok=True)
     qc_report = {
         "ok": True,

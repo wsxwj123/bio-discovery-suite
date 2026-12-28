@@ -1083,7 +1083,8 @@ def cmd_report(args: argparse.Namespace) -> int:
     spec_path = Path(args.summary_spec)
     out_dir = Path(args.output_dir)
 
-    # 阶段 1：严格前置全量校验（未通过则不创建或残留 report.md / report.html）
+    # 阶段 1：严格前置全量校验（先拦输出目录 symlink，再校验规范与上游资产，未通过不建目录不留脏文件）
+    _assert_safe_write_target(out_dir, out_dir.name)
     spec = _validate_summary_spec(spec_path)
     validated_runs = _load_and_validate_runs(run_paths, explicit_roots, out_dir)
 
