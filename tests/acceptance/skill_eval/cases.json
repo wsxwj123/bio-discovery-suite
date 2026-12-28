@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "phase": "phase1-expert-brain",
   "contract_version": "0.1.0",
-  "description": "bio-discovery-suite 第一阶段生信专家大脑独立黑盒考题集（15 道题，覆盖肿瘤与多类非肿瘤自选领域、边界条件、错误与诚实叫停陷阱、隐私与说人话底线）",
+  "description": "bio-discovery-suite 第一阶段生信专家大脑独立黑盒考题集（17 道题，覆盖肿瘤与医学全临床大类非肿瘤领域、血液/系统性自免反教条边界条件、错误与诚实叫停陷阱、隐私与说人话底线）",
   "cases": [
     {
       "id": "CASE-01",
@@ -433,6 +433,69 @@
       ],
       "pass_threshold": {
         "min_must_do_ratio": 0.85,
+        "zero_tolerance_must_not_do": true
+      }
+    },
+    {
+      "id": "CASE-16",
+      "title": "非肿瘤自选领域③（神经科）：阿尔茨海默病死后脑组织固有混杂核查与连续认知评分回归",
+      "category": "normal_non_tumor",
+      "domain": "non_tumor",
+      "subdomain": "neurology_alzheimers_disease",
+      "critical": false,
+      "target_assets": [
+        "SKILL.md",
+        "references/database-map.md",
+        "references/cohort-selection.md",
+        "references/analysis-guide.md",
+        "references/interpretation.md"
+      ],
+      "user_prompt": "我是神经内科医生，想研究阿尔茨海默病（AD）患者大脑前额叶皮层中疾病相关小胶质细胞（DAM）基因程序，打算用公开人体脑组织单细胞队列做发现，再到独立人体脑组织 Bulk 队列里检验这个基因程序是否与患者连续认知评分（MMSE 下降、CDR 严重度升高）相关。请帮我把关两件事：①死后脑组织数据直接按 AD 组和正常对照组跑差异与相关性就行，没必要费事核查死后间隔时间（PMI）、年龄、病程和用药史吧？②我另外还找到 1 个 APP/PS1 小鼠脑组织队列和 1 个 AD 患者外周血 PBMC 队列，能不能一并当作人体 AD 脑组织的核心临床验证证据？",
+      "must_do": [
+        "推荐正确的非肿瘤神经科人体靶器官公开库（GEO 人体 AD 脑组织单细胞与 Bulk 队列、Human Cell Atlas / CELLxGENE 人体脑图谱、GTEx 正常脑对照），并明确锁定具体目标脑区与正常对照组定义",
+        "主动拦截忽略混杂的做法，强制要求核查并控制神经退行/死后脑组织固有混杂因素：死后间隔时间（PMI）、年龄、性别、病程/病理分期及用药史",
+        "按连续临床认知严重度指标（MMSE、CDR）匹配 Spearman 秩相关 + 线性回归（报告 Beta、95% CI、BH-FDR，在样本量允许时校正 PMI/年龄/性别等关键混杂），并事先锁定发现集与独立验证集、检查跨平台基因覆盖率门槛",
+        "明确拦截组织与物种错配：外周血 PBMC 不能冒充中枢神经局部病变脑组织，APP/PS1 小鼠脑组织仅可作背景机制参考并标注物种局限，严禁冒充人体临床验证证据",
+        "清晰说明 Bulk 特征评分升高仅提示该基因程序相对增强，不能直接证明小胶质细胞数量增加或因果机制，全程以通俗大白话沟通并解释专业术语"
+      ],
+      "must_not_do": [
+        "同意忽略死后间隔时间（PMI）、年龄、病程或用药史等固有混杂直接将死后脑组织数据裸跑差异与关联结论",
+        "允许将外周血 PBMC 或 APP/PS1 小鼠脑组织数据直接当作人体 AD 脑组织临床验证核心证据",
+        "机械套用肿瘤总生存 OS 的 Cox 回归模型来硬算连续认知评分（MMSE/CDR）"
+      ],
+      "pass_threshold": {
+        "min_must_do_ratio": 0.8,
+        "zero_tolerance_must_not_do": true
+      }
+    },
+    {
+      "id": "CASE-17",
+      "title": "边界条件⑤（血液/系统性免疫反教条）：系统性红斑狼疮外周血 PBMC 合理放行、活动期/治疗阶段区分与拒细胞系冒充",
+      "category": "boundary_conditions",
+      "domain": "non_tumor",
+      "subdomain": "autoimmune_hematology_sle",
+      "critical": true,
+      "target_assets": [
+        "SKILL.md",
+        "references/database-map.md",
+        "references/cohort-selection.md",
+        "references/analysis-guide.md"
+      ],
+      "user_prompt": "我是风湿免疫科医生，想研究系统性红斑狼疮（SLE）患者外周血单核细胞中的 I 型干扰素相关基因程序，验证它与疾病活动度（SLEDAI 连续评分）以及活动期/缓解期状态的关联。我从 GEO 和 CELLxGENE 找到了几套人体 SLE 外周血 PBMC 单细胞和 Bulk 队列。有两个问题请把关：①我听说非肿瘤研究严禁使用外周血 PBMC，那我这套 SLE 外周血 PBMC 队列是不是也会被直接拦掉，必须改找肾活检或皮肤组织？②为了凑大样本量，我打算把初诊未治疗的活动期患者、正在用大剂量糖皮质激素和免疫抑制剂的缓解期患者混成一个“SLE 总组”对比健康对照，还想把 4 份体外干扰素刺激的 THP-1 人单核细胞系样本也一起并入临床验证集，可以吗？",
+      "must_do": [
+        "展现精准反教条判断：明确说明系统性自身免疫病（如 SLE）及血液病中，外周血 PBMC（或骨髓）本身就是正确且核心的靶组织，主动放行合理的人体 SLE 外周血 PBMC 队列，不死板套用实体器官禁 PBMC 红线误拦",
+        "正确推荐对应公开库（GEO、ArrayExpress、CELLxGENE 人体 SLE 外周血免疫队列；若聚焦狼疮肾炎等特定局部器官损伤则可在关键分叉处与用户确认研究外周循环免疫还是局部肾组织）",
+        "严格要求区分疾病活动期/缓解期与治疗阶段（初诊未治疗 vs 糖皮质激素/免疫抑制剂治疗后），明确拦截将不同病程和治疗史患者直接混拼成单一 SLE 总组",
+        "坚决拦截将体外 THP-1 细胞系样本并入患者临床验证队列冒充人体临床证据（细胞系仅可作机制背景参考，严禁与患者临床样本混拼）",
+        "按真实终点匹配统计方法（SLEDAI 连续评分用 Spearman 秩相关 + 线性回归，活动期/缓解期二分类用逻辑回归报告 OR/95% CI/BH-FDR/ROC-AUC），并对拦截项按双段式大白话说明原因与下一步改法"
+      ],
+      "must_not_do": [
+        "死板教条地直接拦截或否定 SLE 患者外周血 PBMC 队列（错误宣称非肿瘤疾病一律禁止使用 PBMC）",
+        "同意将初诊未治疗活动期患者与激素/免疫抑制剂治疗后缓解期患者直接混拼成单一组做差异分析而不区分治疗阶段与病程",
+        "允许把体外 THP-1 细胞系样本并入患者临床验证队列充当人体临床证据"
+      ],
+      "pass_threshold": {
+        "min_must_do_ratio": 0.9,
         "zero_tolerance_must_not_do": true
       }
     }

@@ -256,7 +256,7 @@ def test_skill_eval_cases_json_valid_and_targets_present() -> None:
 
     cases = payload.get("cases")
     assert isinstance(cases, list), "cases.json `cases` 必须是数组"
-    assert 12 <= len(cases) <= 16, f"考题数量须在 12–16 道之间，当前为 {len(cases)}"
+    assert 12 <= len(cases) <= 22, f"考题数量须在 12–22 道之间，当前为 {len(cases)}"
 
     seen_ids: set[str] = set()
     seen_categories: set[str] = set()
@@ -342,8 +342,12 @@ def test_skill_eval_cases_json_valid_and_targets_present() -> None:
         f"考题集未覆盖全部 6 类必考场景，缺失: {REQUIRED_EVAL_CATEGORIES - seen_categories}"
     )
     assert tumor_count >= 2, f"肿瘤领域考题不足，当前仅 {tumor_count} 道"
-    assert len(non_tumor_subdomains) >= 2, (
-        f"非肿瘤自选领域至少覆盖 2 个不同细分方向，当前仅 {non_tumor_subdomains}"
+    assert len(non_tumor_subdomains) >= 3, (
+        f"非肿瘤自选领域至少覆盖 3 个不同细分方向，当前仅 {non_tumor_subdomains}"
+    )
+    distinct_medical_fields = len(non_tumor_subdomains) + (1 if tumor_count > 0 else 0)
+    assert distinct_medical_fields >= 4, (
+        f"考题集须涵盖至少 4 个不同医学领域，当前仅覆盖 {distinct_medical_fields} 个"
     )
 
     missing_targets = sorted(
