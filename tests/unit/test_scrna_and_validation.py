@@ -773,10 +773,18 @@ def test_singlecell_same_patient_cross_group_paired_pseudobulk(tmp_path: Path) -
     assert pb["pseudobulk_mode"] == "pydeseq2"
     assert pb["n_control_patients"] == 3
     assert pb["n_case_patients"] == 3
+    assert pb["n_unique_patients"] == 3
     assert pb["n_pseudobulk_samples"] == 6
     assert pb["n_paired_patients"] == 3
     assert pb["paired_design_used"] is True
     assert pb["design_formula"] == "~ _bds_pair + _bds_group"
+
+    # 校验损耗表中的独立患者数已去重（3 而非 6），并另列样本单元数 6
+    attr_df = pd.read_csv(out_dir / "tables/scrna_attrition.csv").set_index("stage")
+    assert int(attr_df.loc["pseudobulk_eligible_patients", "count"]) == 3
+    assert int(attr_df.loc["pseudobulk_samples", "count"]) == 6
+    assert summary["dedup_and_attrition"]["pseudobulk_eligible_patients"] == 3
+    assert summary["dedup_and_attrition"]["pseudobulk_samples"] == 6
 
     de_df = pd.read_csv(out_dir / "tables/pseudobulk_de.csv")
     up_rows = de_df[de_df["gene"].astype(str).str.startswith("UPG")]
@@ -997,4 +1005,47 @@ def test_validation_conflicting_patient_outcome_blocked_and_blank_first_row_fill
     scores = pd.read_csv(out_fill / "tables/patient_scores.csv")
     p01_val = scores.loc[scores["patient_id"] == "P01", "event"].iloc[0]
     assert int(float(p01_val)) == 1
+
+    # C) 同一患者在 exclude_baseline_event_col 上一行 1 一行 0 -> 须在剔除前拦截返回 20
+    rows_bm_conflict = [
+        {"sample_id": f"S{i:02d}", "patient_id": f"P{i:02d}", "stage": "primary", "event": i % 2, "baseline_met": "0.00"}
+        for i in range(1, 16)
+    ]
+    rows_bm_conflict.append(
+        {"sample_id": "S01_REP", "patient_id": "P01", "stage": "primary", "event": 1, "baseline_met": "1.00"}
+    )
+    meta_bm_conflict = tmp_path / "meta_bm_conflict.csv"
+    pd.DataFrame(rows_bm_conflict).to_csv(meta_bm_conflict, index=False)
+
+    p_bm = _run_cli(
+        "validation.py",
+        [
+            "run",
+            "--matrix",
+            str(mat_csv),
+            "--metadata",
+            str(meta_bm_conflict),
+            "--signature",
+            str(sig_json),
+            "--output-dir",
+            str(tmp_path / "out_bm_conflict"),
+            "--endpoint-type",
+            "binary",
+            "--endpoint-name",
+            "relapse",
+            "--event-col",
+            "event",
+            "--exclude-baseline-event-col",
+            "baseline_met",
+            "--json",
+        ],
+    )
+    assert p_bm.returncode == 20
+    assert json.loads(p_bm.stdout)["error_code"] == "CONFLICTING_PATIENT_OUTCOME"
+
+    # D) 浮点等价归一化："0" vs "0.00" 与 "1" vs "1.00" 不误判冲突
+    assert val_mod._canonicalize_outcome_value("0") == "0"
+    assert val_mod._canonicalize_outcome_value("0.00") == "0"
+    assert val_mod._canonicalize_outcome_value("1") == "1"
+    assert val_mod._canonicalize_outcome_value("1.00") == "1"
 

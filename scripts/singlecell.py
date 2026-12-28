@@ -375,12 +375,25 @@ def _load_inputs_with_dedup(
                 meta_patient_col = cand
                 break
 
+    meta_by_matrix: dict[str, dict[str, Any]] = {}
+    meta_by_sample: dict[str, dict[str, Any]] = {}
     meta_by_patient: dict[str, dict[str, Any]] = {}
-    if meta_patient_col:
-        for _, row in meta_df.iterrows():
+    meta_matrix_col = next((c for c in ("matrix_id", "matrix") if c in meta_df.columns), None)
+    meta_sample_col = next((c for c in ("sample_id", "sample", "geo_accession") if c in meta_df.columns), None)
+    for _, row in meta_df.iterrows():
+        rd = row.to_dict()
+        if meta_matrix_col:
+            mk = _clean_str(row.get(meta_matrix_col))
+            if mk and mk not in meta_by_matrix:
+                meta_by_matrix[mk] = rd
+        if meta_sample_col:
+            sk = _clean_str(row.get(meta_sample_col))
+            if sk and sk not in meta_by_sample:
+                meta_by_sample[sk] = rd
+        if meta_patient_col:
             pid = _clean_str(row.get(meta_patient_col))
             if pid and pid not in meta_by_patient:
-                meta_by_patient[pid] = row.to_dict()
+                meta_by_patient[pid] = rd
 
     if input_path.is_file() and input_path.suffix.lower() in {".csv", ".tsv", ".tab"}:
         manifest_df = _read_table(input_path, "多矩阵清单 manifest")
@@ -449,10 +462,20 @@ def _load_inputs_with_dedup(
         for unit in unique_units:
             sub = _read_single_unit(unit["matrix_path"], unit["matrix_id"])
             pid = unit["patient_id"]
+            mid = unit["matrix_id"]
             sub.obs[patient_col] = pid
-            sub.obs["matrix_id"] = unit["matrix_id"]
-            m_info = meta_by_patient.get(pid, {})
+            sub.obs["matrix_id"] = mid
             u_row = unit["row"]
+            # 元数据匹配优先按 matrix_id / sample_id，未命中再回退 patient_id
+            m_info = meta_by_matrix.get(mid)
+            if m_info is None:
+                raw_sids = _clean_str(u_row.get("sample_ids") or u_row.get("sample_id"))
+                for sid_tok in re.split(r"[,;|\s]+", raw_sids):
+                    if sid_tok and sid_tok in meta_by_sample:
+                        m_info = meta_by_sample[sid_tok]
+                        break
+            if m_info is None:
+                m_info = meta_by_patient.get(pid, {})
             for col in (group_col, batch_col, pair_col):
                 if not col:
                     continue
@@ -1147,7 +1170,7 @@ def _parse_gmt(gmt_path: Path) -> dict[str, list[str]]:
             suggestion="请核对 `--gmt` 路径是否正确后重试。",
         )
     gene_sets: dict[str, list[str]] = {}
-    for line in gmt_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in gmt_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
         parts = [p.strip() for p in line.split("\t") if p.strip()]
         if len(parts) >= 3:
             name = parts[0]
@@ -1315,6 +1338,7 @@ def _run_pseudobulk_de(
                 "reason": "未指定组间比较分组列（`--group-col`），仅完成图谱聚类、注释与特征基因提取。",
                 "n_control_patients": 0,
                 "n_case_patients": 0,
+                "n_unique_patients": 0,
                 "n_pseudobulk_samples": 0,
                 "n_paired_patients": 0,
                 "batch_confounded": False,
@@ -1338,6 +1362,7 @@ def _run_pseudobulk_de(
                 "reason": f"目标亚群内分组列 `{group_col}` 有效组别少于 2 组，已自动转为探索模式，不输出组间 P 值。",
                 "n_control_patients": 0,
                 "n_case_patients": 0,
+                "n_unique_patients": 0,
                 "n_pseudobulk_samples": 0,
                 "n_paired_patients": 0,
                 "batch_confounded": False,
@@ -1407,9 +1432,10 @@ def _run_pseudobulk_de(
     pb_counts = pd.DataFrame(pb_rows, index=pb_meta["pb_sample_id"].values, columns=genes)
     pb_meta = pb_meta.set_index("pb_sample_id")
 
-    # 分别统计对照组与病例组的独立患者数，并识别同一患者跨两组配对设计
+    # 分别统计对照组与病例组的独立患者数，并计算真实去重独立患者总数与跨两组配对患者数
     n_ctrl = int(pb_meta.loc[pb_meta[group_col] == ctrl, "patient_id"].nunique())
     n_case = int(pb_meta.loc[pb_meta[group_col] == case, "patient_id"].nunique())
+    n_unique_patients = int(pb_meta["patient_id"].nunique())
     n_paired_patients = int((pb_meta.groupby("patient_id")[group_col].nunique() >= 2).sum())
     batch_confounded = _is_batch_completely_confounded(pb_meta, group_col, batch_col)
 
@@ -1460,6 +1486,7 @@ def _run_pseudobulk_de(
                 "reason": "；".join(degrade_reasons) + "。已自动切换为探索描述模式，仅输出表达趋势与图谱，不输出组间 P 值或 FDR。",
                 "n_control_patients": n_ctrl,
                 "n_case_patients": n_case,
+                "n_unique_patients": n_unique_patients,
                 "n_pseudobulk_samples": int(len(pb_meta)),
                 "n_paired_patients": n_paired_patients,
                 "patients_below_min_cells": patients_below_min,
@@ -1578,6 +1605,7 @@ def _run_pseudobulk_de(
         "paired_design_used": paired_used,
         "n_control_patients": n_ctrl,
         "n_case_patients": n_case,
+        "n_unique_patients": n_unique_patients,
         "n_pseudobulk_samples": int(len(pb_meta)),
         "n_paired_patients": n_paired_patients,
         "patients_below_min_cells": patients_below_min,
@@ -1993,9 +2021,15 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         },
         {
             "stage": "pseudobulk_eligible_patients",
-            "description": "目标亚群达标进入患者级比较的独立患者总数",
-            "count": int(pb_info.get("n_control_patients", 0)) + int(pb_info.get("n_case_patients", 0)),
+            "description": "目标亚群达标进入患者级比较的去重独立患者总数",
+            "count": int(pb_info.get("n_unique_patients", 0)),
             "unit": "patients",
+        },
+        {
+            "stage": "pseudobulk_samples",
+            "description": "目标亚群按（患者×分组）聚合的 Pseudobulk 样本单元总数",
+            "count": int(pb_info.get("n_pseudobulk_samples", 0)),
+            "unit": "samples",
         },
     ]
     _write_csv(tables_dir / "scrna_attrition.csv", pd.DataFrame(attrition_rows))
@@ -2006,6 +2040,8 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         "target_celltype_cells": target_cells,
         "n_control_patients": int(pb_info.get("n_control_patients", 0)),
         "n_case_patients": int(pb_info.get("n_case_patients", 0)),
+        "pseudobulk_eligible_patients": int(pb_info.get("n_unique_patients", 0)),
+        "pseudobulk_samples": int(pb_info.get("n_pseudobulk_samples", 0)),
     }
 
     celltype_counts = {

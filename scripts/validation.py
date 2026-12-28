@@ -357,7 +357,7 @@ def _load_signature_genes(sig_path: Path) -> list[str]:
 def _parse_single_gdc_star_file(tsv_path: Path, norm_col: str) -> tuple[pd.Series, int]:
     opener = gzip.open if tsv_path.suffix.lower() == ".gz" else open
     data_lines: list[str] = []
-    with opener(tsv_path, "rt", encoding="utf-8", errors="replace") as fh:
+    with opener(tsv_path, "rt", encoding="utf-8-sig", errors="replace") as fh:
         for line in fh:
             if line.startswith("#") or not line.strip():
                 continue
@@ -691,21 +691,25 @@ def _parse_binary_series(series: pd.Series, col_name: str, *, allow_missing: boo
 
 
 def _canonicalize_outcome_value(raw: Any) -> str:
-    """将临床结局值归一化为可比对键（处理 '1' vs '1.0'、'Yes' vs 'yes' 避免误判冲突）。"""
+    """将临床结局值归一化为可比对键（优先按数值归一化，使 '0' 与 '0.00'、'1' 与 '1.00' 等价）。"""
     cleaned = _clean_str(raw)
     if not cleaned:
         return ""
+    try:
+        num = float(cleaned)
+        if math.isfinite(num):
+            if num == 0.0:
+                return "0"
+            if num == 1.0:
+                return "1"
+            return f"num:{num:.6g}"
+    except ValueError:
+        pass
     low = cleaned.lower()
     if low in POSITIVE_TOKENS:
         return "1"
     if low in NEGATIVE_TOKENS:
         return "0"
-    try:
-        num = float(cleaned)
-        if math.isfinite(num):
-            return f"num:{num:.6g}"
-    except ValueError:
-        pass
     return f"str:{low}"
 
 
@@ -784,15 +788,32 @@ def _align_patients_and_filter(
                     details={"stage_col": col, "n_conflicted_patients": int(len(multi_pts))},
                 )
 
-    # 剔除初诊已发生事件病例（如 GSE21257 初诊已转移）
+    # 剔除初诊已发生事件病例（如 GSE21257 初诊已转移）：先按患者核查该列是否存在 1/0 冲突，再整患者剔除
     n_excluded_baseline_event = 0
     if exclude_baseline_event_col:
         real_excl_col = _detect_col(df, exclude_baseline_event_col, (exclude_baseline_event_col,))
         assert real_excl_col is not None
         excl_flags = _parse_binary_series(df[real_excl_col], real_excl_col, allow_missing=True)
-        drop_mask = excl_flags == 1.0
-        n_excluded_baseline_event = int(df.loc[drop_mask, patient_col].nunique())
-        df = df.loc[~drop_mask].copy()
+        # 严禁先删 =1 行掩盖冲突：先按 patient_col 核查同一患者是否同时存在 1 与 0
+        for pid, grp_idx in df.groupby(patient_col, sort=False).groups.items():
+            pt_flags = excl_flags.loc[grp_idx].dropna().unique().tolist()
+            if len(pt_flags) > 1:
+                examples = sorted({_clean_str(v) for v in df.loc[grp_idx, real_excl_col].tolist() if _clean_str(v)})[:4]
+                raise ValidationError(
+                    exit_code=EXIT_DATA,
+                    error_code="CONFLICTING_PATIENT_OUTCOME",
+                    reason=(
+                        f"患者 `{pid}` 在初诊事件剔除列 `{real_excl_col}` 中同时存在互相冲突的记录"
+                        f"（{', '.join(examples)}），严禁静默删行或双计入队列。"
+                    ),
+                    suggestion=(
+                        f"请核查临床表中患者 `{pid}` 的 `{real_excl_col}` 字段并统一为一致状态后重试。"
+                    ),
+                    details={"patient_id": str(pid), "column": real_excl_col, "conflicting_values": examples},
+                )
+        excluded_pids = set(df.loc[excl_flags == 1.0, patient_col].tolist())
+        n_excluded_baseline_event = len(excluded_pids)
+        df = df.loc[~df[patient_col].isin(excluded_pids)].copy()
         if df.empty:
             raise ValidationError(
                 exit_code=EXIT_DATA,
