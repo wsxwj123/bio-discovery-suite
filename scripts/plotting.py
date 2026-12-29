@@ -74,7 +74,10 @@ URL_QUERY_SECRET_RE = re.compile(
 )
 URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s\"'<>]+@")
 PERCENT_HEX_RE = re.compile(r"%[0-9A-F]{2}")
-PNG_DATA_URI_RE = re.compile(r"^data:image/png;base64,[A-Za-z0-9+/=]+$")
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+PNG_DATA_URI_RE = re.compile(
+    r"^data:image/png;base64,(?=iVBORw0KGgo)(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"
+)
 
 INDIVIDUAL_TABLE_FILENAME_TOKENS: tuple[str, ...] = (
     "patient_scores",
@@ -817,6 +820,19 @@ def _load_and_validate_runs(
                 )
 
             png_path = _validate_asset_file(str(png_ref), run_dir, allowed_roots, label=f"核心图 {fig_id} (PNG)")
+            with png_path.open("rb") as fh:
+                png_header = fh.read(len(PNG_MAGIC))
+            if png_header != PNG_MAGIC:
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="INVALID_PNG_FILE",
+                    reason=(
+                        f"证据链核验失败：核心图 `{fig_id}`（`{png_ref}`）不是合法的 PNG 位图文件"
+                        "（文件头与标准 PNG 魔数不匹配）。"
+                    ),
+                    suggestion="请确认上游已生成真实有效的 300 dpi PNG 位图文件（而非文本或其他格式伪装）后重试。",
+                    details={"figure_id": fig_id, "raw_ref": str(png_ref)},
+                )
             vec_path = _validate_asset_file(
                 str(vec_ref), run_dir, allowed_roots, label=f"核心图 {fig_id} ({vec_kind.upper()})"
             )
@@ -1321,7 +1337,16 @@ def _esc(val: Any) -> str:
 
 def _encode_png_data_uri(png_path: Path) -> str:
     """将已通过安全门禁与落盘的 PNG 位图编码为单行 ASCII Base64 Data URI。"""
-    b64_payload = base64.b64encode(png_path.read_bytes()).decode("ascii")
+    raw_bytes = png_path.read_bytes()
+    if not raw_bytes.startswith(PNG_MAGIC):
+        raise PlottingError(
+            exit_code=EXIT_DATA,
+            error_code="INVALID_PNG_FILE",
+            reason=f"归档核心图 `{png_path.name}` 不是合法的 PNG 位图文件（缺少标准 PNG 文件头）。",
+            suggestion="请确认归档 PNG 文件完整且未被损坏后重试。",
+            details={"filename": png_path.name},
+        )
+    b64_payload = base64.b64encode(raw_bytes).decode("ascii")
     return f"data:image/png;base64,{b64_payload}"
 
 
@@ -1338,8 +1363,8 @@ def _render_html_figure_card(fig: dict[str, Any], png_data_uri: str) -> str:
     title = fig["display_title"]
     note = fig["note"]
     # 内嵌已通过安全校验与落盘的 PNG Base64 位图以实现单文件离线可看，绝不内联 <svg>；
-    # 仅对非图像文本段执行 redact_text，避免脱敏规则误伤长 Base64 字节流。
-    prefix = redact_text('        <figure class="fig-card">\n          <img src="')
+    # 仅对含动态字段的文本段执行 redact_text，避免脱敏规则误伤长 Base64 字节流与静态标签。
+    prefix = '        <figure class="fig-card">\n          <img src="'
     suffix = redact_text(
         f'" alt="{_esc(f"图 {num}：{title}")}" />\n'
         "          <figcaption>\n"
@@ -1397,7 +1422,7 @@ def _render_html(
         finding_blocks.append(block_head + (f"{figs_html}\n" if figs_html else "") + "      </div>")
 
     if unlinked_figures:
-        unlinked_head = redact_text(
+        unlinked_head = (
             '      <div class="finding-block">\n'
             '        <div class="finding-head"><span class="finding-title">配套核心图表与读图说明</span></div>\n'
         )

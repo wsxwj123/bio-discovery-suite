@@ -2248,7 +2248,7 @@ def test_v012_html_inline_png_not_corrupted_by_secret_redaction(
 
 
 def test_v012_render_html_figure_card_rejects_non_png_data_uri() -> None:
-    """_render_html_figure_card 仅允许严格 ASCII Base64 PNG Data URI，拦截外链、SVG 内联与注入串。"""
+    """_render_html_figure_card 仅允许严格 4 字符对齐且具 PNG 魔数头的 Base64 Data URI。"""
     fig = {
         "id": "plot1",
         "fig_num": 1,
@@ -2261,10 +2261,105 @@ def test_v012_render_html_figure_card_rejects_non_png_data_uri() -> None:
         "",
         "audit_bundle/figures/r01_u_01_plot1.png",
         "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
-        'data:image/png;base64,AAAA" onerror="alert(1)',
+        "data:image/png;base64,AAAA",  # 合法 Base64 但非 PNG 魔数头
+        "data:image/png;base64,iVBORw0KGgo",  # 长度非 4 的倍数
+        "data:image/png;base64,iVBORw0KGgoA=",  # 错误 padding 与非 4 字节对齐
+        'data:image/png;base64,iVBORw0KGgo=" onerror="alert(1)',
     ]
     for bad in bad_uris:
         with pytest.raises(plotting.PlottingError) as ei:
             plotting._render_html_figure_card(fig, bad)
         assert ei.value.exit_code == 20
         assert ei.value.error_code == "INVALID_INLINE_PNG_DATA_URI"
+
+    # 8 字节 PNG 魔数的标准 4 字符对齐 Base64 应放行
+    valid_card = plotting._render_html_figure_card(fig, "data:image/png;base64,iVBORw0KGgo=")
+    assert 'src="data:image/png;base64,iVBORw0KGgo="' in valid_card
+
+
+def test_v012_fake_png_blocked_preflight_and_unlinked_figure_inlined(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """伪装非 PNG 文件在阶段 1 被 INVALID_PNG_FILE 拦截且零脏文件；unlinked_figures 分支同样正确内联 Base64 PNG。"""
+    # 1) 伪装文本为 .png -> 阶段 1 拦截，返回 20 / INVALID_PNG_FILE，且不创建输出目录
+    bad_run = tmp_path / "run_fake_png"
+    (bad_run / "tables").mkdir(parents=True)
+    (bad_run / "figures").mkdir(parents=True)
+    pd.DataFrame([{"metric": "HR", "value": 1.2}]).to_csv(bad_run / "tables/res.csv", index=False)
+    (bad_run / "figures/fake.png").write_text("NOT_A_REAL_PNG_SECRET_TEXT\n", encoding="utf-8")
+    (bad_run / "figures/fake.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>\n', encoding="utf-8"
+    )
+    bad_meta = bad_run / "run_meta.json"
+    bad_meta.write_text(
+        json.dumps(
+            {
+                "run_id": "fake_png_run",
+                "tables": ["tables/res.csv"],
+                "figures": [{"id": "fake", "png": "figures/fake.png", "svg": "figures/fake.svg"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    spec_path = tmp_path / "spec_unlinked.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "project_title": "非 PNG 拦截与未绑定图表内联测试",
+                "research_question": "检验前置 PNG 魔数拦截与 unlinked_figures Base64 内联",
+                "verdict": "exploratory",
+                "verdict_summary": "探索线索",
+                "confirmed_findings": [],
+                "exploratory_clues": ["未显式绑定 figure_id 的纯文本线索"],
+                "negative_results": [],
+                "limitations_and_confounders": ["单元测试"],
+                "wetlab_priorities": [],
+                "figure_notes": {},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    out_fake = tmp_path / "out_fake_png"
+    capsys.readouterr()
+    rc_fake = plotting.main(
+        [
+            "report",
+            "--runs",
+            str(bad_meta),
+            "--summary-spec",
+            str(spec_path),
+            "--output-dir",
+            str(out_fake),
+            "--json",
+        ]
+    )
+    cap_fake = capsys.readouterr()
+    assert rc_fake == 20
+    assert json.loads(cap_fake.out)["error_code"] == "INVALID_PNG_FILE"
+    assert not out_fake.exists()
+
+    # 2) 合法 PNG 但不绑定到任何 finding（走 unlinked_figures 分支）-> 同样正确内联 Base64 PNG
+    good_meta = _create_valid_run(tmp_path / "run_unlinked_ok")
+    expected_bytes = (tmp_path / "run_unlinked_ok/figures/plot1.png").read_bytes()
+    out_unlinked = tmp_path / "out_unlinked_ok"
+    rc_ok = plotting.main(
+        [
+            "report",
+            "--runs",
+            str(good_meta),
+            "--summary-spec",
+            str(spec_path),
+            "--output-dir",
+            str(out_unlinked),
+            "--json",
+        ]
+    )
+    assert rc_ok == 0
+    html_text = (out_unlinked / "report.html").read_text(encoding="utf-8")
+    assert "配套核心图表与读图说明" in html_text
+    img_srcs = re.findall(r'<img\b[^>]*\bsrc="([^"]+)"', html_text, re.I)
+    assert len(img_srcs) == 1
+    assert img_srcs[0].startswith("data:image/png;base64,iVBORw0KGgo")
+    decoded = base64.b64decode(img_srcs[0].split(",", 1)[1], validate=True)
+    assert hashlib.sha256(decoded).hexdigest() == hashlib.sha256(expected_bytes).hexdigest()
