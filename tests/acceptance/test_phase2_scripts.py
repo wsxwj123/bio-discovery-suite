@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
 import io
@@ -2222,17 +2223,26 @@ def test_18_plotting_report_full_chain_five_sections_and_xss_safety(
     assert "onerror=alert(1)>" not in html_text, "report.html 存在未转义事件属性 XSS 漏洞"
     assert "&lt;script&gt;" in html_text, "XSS payload 应经 html.escape 转义后安全呈现"
     assert not re.search(r"<svg\b", html_text, re.I), (
-        "report.html 禁止直接拼接内联原始 <svg> 标签，必须使用相对路径 <img src>"
+        "report.html 禁止直接拼接内联原始 <svg> 标签，必须使用内联 Base64 PNG <img src>"
     )
 
     img_srcs = re.findall(r'<img\b[^>]*\bsrc="([^"]+)"', html_text, re.I)
-    assert img_srcs, "report.html 须包含至少一张通过 <img src> 引用的图表"
+    assert img_srcs, "report.html 须包含至少一张通过 <img src> 内嵌的图表"
+    bundle_png_hashes = {
+        hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in (out_dir / "audit_bundle" / "figures").glob("*.png")
+    }
+    assert bundle_png_hashes, "audit_bundle/figures 下应保留归档 PNG 副本"
     for src in img_srcs:
-        assert not src.startswith(("/", "file://", "http://", "https://")) and not re.match(
-            r"^[A-Za-z]:\\", src
-        ), f"report.html 图片必须使用离线相对路径，实际为: {src!r}"
-        resolved = (out_dir / urllib.parse.unquote(src)).resolve()
-        assert resolved.is_file(), f"report.html 相对图片路径指向不存在的文件: {src!r}"
+        assert src.startswith("data:image/png;base64,"), (
+            f"report.html 图片必须使用 data:image/png;base64, 内联嵌入以保证单文件可独立查看，实际为: {src[:80]!r}"
+        )
+        raw_bytes = base64.b64decode(src.split(",", 1)[1], validate=True)
+        with Image.open(io.BytesIO(raw_bytes)) as decoded_img:
+            assert decoded_img.format == "PNG"
+        assert hashlib.sha256(raw_bytes).hexdigest() in bundle_png_hashes, (
+            "report.html 内嵌 Base64 PNG 字节与 audit_bundle/figures 归档图不一致"
+        )
 
 
 def test_19_plotting_report_honest_negative_stop_allows_empty_findings_and_wetlab(
@@ -2628,8 +2638,16 @@ def test_22_chinese_and_spaces_paths_end_to_end(tmp_path: Path) -> None:
 
     html_text = (rep_out / "report.html").read_text(encoding="utf-8")
     img_srcs = re.findall(r'<img\b[^>]*\bsrc="([^"]+)"', html_text, re.I)
-    assert img_srcs, "中文空格路径下 report.html 须包含可解析的相对路径图片"
+    assert img_srcs, "中文空格路径下 report.html 须包含可解码的内联 Base64 PNG 图片"
+    bundle_png_hashes = {
+        hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in (rep_out / "audit_bundle" / "figures").glob("*.png")
+    }
     for src in img_srcs:
-        assert (rep_out / urllib.parse.unquote(src)).resolve().is_file(), (
-            f"中文空格路径下图片引用无法定位: {src!r}"
+        assert src.startswith("data:image/png;base64,"), (
+            f"中文空格路径下图片必须使用 Base64 内联 PNG: {src[:80]!r}"
+        )
+        raw_bytes = base64.b64decode(src.split(",", 1)[1], validate=True)
+        assert hashlib.sha256(raw_bytes).hexdigest() in bundle_png_hashes, (
+            "中文空格路径下内嵌图片内容与归档 PNG 不一致"
         )
