@@ -54,7 +54,7 @@ def test_pyproject_toml_pep621_and_permissive_only() -> None:
 
     # Python 3.10 兼容解析：检查核心字段与依赖声明
     assert 'name = "bio-discovery-suite"' in raw
-    assert 'version = "0.1.0"' in raw
+    assert 'version = "0.1.1"' in raw
     assert 'license = "MIT"' in raw
     assert 'requires-python = ">=3.10"' in raw
     assert "pydeseq2>=0.5.0,<0.7.0" in raw
@@ -867,7 +867,7 @@ def test_cohort_download_write_target_symlink_blocked(tmp_path: Path) -> None:
 def test_plotting_same_run_id_prefix_and_redacted_manifest_sha256(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """多个同名 run_id 归档互不覆盖，且脱敏后 bundle_manifest.json SHA-256 与落盘文件严格一致。"""
+    """多 run 归档带 r01/r02 前缀、脱敏后 manifest 哈希一致，且重复 run_id 前置拦截（20）。"""
     monkeypatch.setenv("NCBI_API_KEY", "SECRET_IN_TABLE_999")
     r1 = _create_valid_run(tmp_path / "r1")
     r2 = _create_valid_run(tmp_path / "r2")
@@ -879,7 +879,7 @@ def test_plotting_same_run_id_prefix_and_redacted_manifest_sha256(
     spec_path.write_text(
         json.dumps(
             {
-                "project_title": "双同名 run 归档与哈希一致测试",
+                "project_title": "多队列归档与哈希一致测试",
                 "research_question": "校验 r01/r02 前缀与最终哈希",
                 "verdict": "confirmed",
                 "verdict_summary": "验证通过",
@@ -894,6 +894,30 @@ def test_plotting_same_run_id_prefix_and_redacted_manifest_sha256(
         ),
         encoding="utf-8",
     )
+
+    # 1) 重复 run_id 前置拦截返回 20 且不残留脏报告
+    out_dup = tmp_path / "out_dup_id"
+    rc_dup = plotting.main(
+        [
+            "report",
+            "--runs",
+            str(r1),
+            str(r2),
+            "--summary-spec",
+            str(spec_path),
+            "--output-dir",
+            str(out_dup),
+            "--json",
+        ]
+    )
+    assert rc_dup == 20
+    assert not (out_dup / "report.md").exists()
+
+    # 2) 为 r2 设置唯一 run_id 后成功归档，带 r01_/r02_ 前缀且哈希一致
+    r2_meta = json.loads(r2.read_text(encoding="utf-8"))
+    r2_meta["run_id"] = "unit_run_2"
+    r2.write_text(json.dumps(r2_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
     out_dir = tmp_path / "out_multi"
     rc = plotting.main(
         [
@@ -1591,3 +1615,538 @@ def test_download_duplicate_filenames_deduped_and_posix_screen_permissions(
     assert rc_sc == 0
     if os.name == "posix":
         assert (os.stat(sc_out / "screening_result.json").st_mode & 0o777) == 0o600
+
+
+# ---------------------------------------------------------------------------
+# 6. v0.1.1 专项回归单测（R02 / R04-cohort / R06 / R08）
+# ---------------------------------------------------------------------------
+
+
+def test_v011_r02_plotting_ambiguous_bare_id_and_qualified_binding(tmp_path: Path) -> None:
+    """R02：多 run 重名 figure_id 裸引用返回 AMBIGUOUS_FIGURE_ID，限定 ID 精准绑定互不覆盖。"""
+    def _mk_run(d: Path, run_id: str, rgb: tuple[int, int, int]) -> Path:
+        (d / "tables").mkdir(parents=True)
+        (d / "figures").mkdir(parents=True)
+        pd.DataFrame([{"metric": "HR", "value": 1.5}]).to_csv(d / "tables/res.csv", index=False)
+        Image.new("RGB", (600, 400), color=rgb).save(d / "figures/km.png", format="PNG", dpi=(300, 300))
+        (d / "figures/km.svg").write_text(
+            f'<svg xmlns="http://www.w3.org/2000/svg"><text>{run_id}</text></svg>', encoding="utf-8"
+        )
+        mp = d / "run_meta.json"
+        mp.write_text(
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "tables": ["tables/res.csv"],
+                    "figures": [{"id": "km_OS", "png": "figures/km.png", "svg": "figures/km.svg"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return mp
+
+    m1 = _mk_run(tmp_path / "r1", "cohort_a", (210, 50, 50))
+    m2 = _mk_run(tmp_path / "r2", "cohort_b", (40, 80, 210))
+
+    spec_ambig = tmp_path / "spec_ambig.json"
+    spec_ambig.write_text(
+        json.dumps(
+            {
+                "project_title": "重名图拦截",
+                "research_question": "检验裸 ID 歧义拦截",
+                "verdict": "confirmed",
+                "verdict_summary": "双队列",
+                "confirmed_findings": [{"text": "发现 1", "figure_id": "km_OS"}],
+                "exploratory_clues": [],
+                "negative_results": [],
+                "limitations_and_confounders": ["局限"],
+                "wetlab_priorities": ["复核"],
+                "figure_notes": {},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    out_ambig = tmp_path / "out_ambig"
+    rc_ambig = plotting.main(
+        [
+            "report",
+            "--runs",
+            str(m1),
+            str(m2),
+            "--summary-spec",
+            str(spec_ambig),
+            "--output-dir",
+            str(out_ambig),
+            "--json",
+        ]
+    )
+    assert rc_ambig == 20
+    assert not (out_ambig / "report.md").exists()
+
+    spec_ok = tmp_path / "spec_ok.json"
+    spec_ok.write_text(
+        json.dumps(
+            {
+                "project_title": "限定图号绑定",
+                "research_question": "检验限定 ID 独立配对",
+                "verdict": "confirmed",
+                "verdict_summary": "双队列独立成立",
+                "confirmed_findings": [
+                    {"text": "发现 A", "figure_id": "cohort_a:km_OS"},
+                    {"text": "发现 B", "figure_id": "cohort_b:km_OS"},
+                ],
+                "exploratory_clues": [],
+                "negative_results": [],
+                "limitations_and_confounders": ["局限"],
+                "wetlab_priorities": ["复核"],
+                "figure_titles": {
+                    "cohort_a:km_OS": "队列 A 生存曲线",
+                    "cohort_b:km_OS": "队列 B 生存曲线",
+                },
+                "figure_notes": {
+                    "cohort_a:km_OS": "说明 A",
+                    "cohort_b:km_OS": "说明 B",
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    out_ok = tmp_path / "out_ok"
+    rc_ok = plotting.main(
+        [
+            "report",
+            "--runs",
+            str(m1),
+            str(m2),
+            "--summary-spec",
+            str(spec_ok),
+            "--output-dir",
+            str(out_ok),
+            "--json",
+        ]
+    )
+    assert rc_ok == 0
+    md = (out_ok / "report.md").read_text(encoding="utf-8")
+    assert "队列 A 生存曲线" in md and "队列 B 生存曲线" in md
+    assert "说明 A" in md and "说明 B" in md
+
+
+def test_v011_r04_r06_r08_cohort_patient_epv_conflict_leading_zero_and_no_echo(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R04/R06/R08：前导零保留、去重患者 EPV、同患者冲突拦截、NaN/inf 拦截与非法文本零回显。"""
+    # 1) 前导零保留 + 重复患者一致折叠
+    clin_csv = tmp_path / "clin_dedup.csv"
+    clin_csv.write_text(
+        "sample_id,patient_id,os_months,os_event\n"
+        + "".join(f"SA{i},01,12.0,1\n" for i in range(1, 15))
+        + "SB1,1,24.0,0\n",
+        encoding="utf-8",
+    )
+    out_dedup = tmp_path / "out_dedup"
+    rc_d = cohort.main(
+        [
+            "qc",
+            "--purpose",
+            "clinical_outcome",
+            "--metadata",
+            str(clin_csv),
+            "--patient-col",
+            "patient_id",
+            "--endpoint-type",
+            "time_to_event",
+            "--time-col",
+            "os_months",
+            "--event-col",
+            "os_event",
+            "--output-dir",
+            str(out_dedup),
+            "--json",
+        ]
+    )
+    assert rc_d == 0
+    rep = json.loads((out_dedup / "qc_report.json").read_text(encoding="utf-8"))
+    assert rep["unique_patients"] == 2
+    assert rep["n_events"] == 1
+    assert rep["max_covariates_epv10"] == 0
+
+    # 2) 同患者结局冲突 -> 20（且不泄露患者原值）
+    conflict_csv = tmp_path / "clin_conflict.csv"
+    conflict_csv.write_text(
+        "patient_id,os_months,os_event\n"
+        "SECRET_PID_42,12.0,1\n"
+        "SECRET_PID_42,12.0,0\n"
+        "P2,24.0,0\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    rc_c = cohort.main(
+        [
+            "qc",
+            "--purpose",
+            "clinical_outcome",
+            "--metadata",
+            str(conflict_csv),
+            "--patient-col",
+            "patient_id",
+            "--endpoint-type",
+            "time_to_event",
+            "--time-col",
+            "os_months",
+            "--event-col",
+            "os_event",
+            "--output-dir",
+            str(tmp_path / "out_conflict"),
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc_c == 20
+    assert "SECRET_PID_42" not in captured.out
+    assert "SECRET_PID_42" not in captured.err
+
+    # 3) 非法二分类值零回显
+    bad_bin = tmp_path / "bad_bin.csv"
+    bad_bin.write_text(
+        "patient_id,met\nP1,0\nP2,1\nP3,FREE_TEXT_PRIVACY_NOTE\n", encoding="utf-8"
+    )
+    capsys.readouterr()
+    rc_b = cohort.main(
+        [
+            "qc",
+            "--purpose",
+            "clinical_outcome",
+            "--metadata",
+            str(bad_bin),
+            "--patient-col",
+            "patient_id",
+            "--endpoint-type",
+            "binary",
+            "--event-col",
+            "met",
+            "--output-dir",
+            str(tmp_path / "out_bad_bin"),
+            "--json",
+        ]
+    )
+    cap_b = capsys.readouterr()
+    assert rc_b == 20
+    assert "FREE_TEXT_PRIVACY_NOTE" not in cap_b.out
+    assert "FREE_TEXT_PRIVACY_NOTE" not in cap_b.err
+
+    # 4) 含 NaN / inf 的整数矩阵判定 is_raw_integer_counts 为 False
+    df_nan = pd.DataFrame({"S1": [10.0, np.nan], "S2": [20.0, 30.0]}, index=["G1", "G2"])
+    is_cnt, stats = cohort._check_matrix_is_raw_counts(df_nan)
+    assert is_cnt is False and stats["has_non_finite"] is True and stats["n_nan"] == 1
+
+    # 5) confirmed 空发现拦截
+    meta_ok = _create_valid_run(tmp_path / "run_empty_conf")
+    bad_conf = tmp_path / "bad_conf.json"
+    bad_conf.write_text(
+        json.dumps(
+            {
+                "project_title": "空发现校验",
+                "research_question": "校验 confirmed 不可无发现",
+                "verdict": "confirmed",
+                "verdict_summary": "矛盾",
+                "confirmed_findings": ["   "],
+                "exploratory_clues": [],
+                "negative_results": [],
+                "limitations_and_confounders": ["局限"],
+                "wetlab_priorities": [],
+                "figure_notes": {},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    rc_conf = plotting.main(
+        [
+            "report",
+            "--runs",
+            str(meta_ok),
+            "--summary-spec",
+            str(bad_conf),
+            "--output-dir",
+            str(tmp_path / "out_bad_conf"),
+            "--json",
+        ]
+    )
+    assert rc_conf == 20
+
+
+def test_v011_p0_p1_inconclusive_verdict_duplicate_run_id_and_whitelist_preview(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """覆盖 P0-3 inconclusive 第四档裁决、P1-2 DUPLICATE_RUN_ID 与汇总表白名单+个体列黑名单双保险。"""
+    run_dir = tmp_path / "run_wl"
+    (run_dir / "tables").mkdir(parents=True)
+    (run_dir / "figures").mkdir(parents=True)
+    pd.DataFrame([{"endpoint": "OS", "hr": 1.05, "fdr": 0.62}]).to_csv(
+        run_dir / "tables/validation_results.csv", index=False
+    )
+    # 未命中汇总白名单的普通自定义表 -> 不得预览行内容
+    pd.DataFrame([{"col_a": "UNLISTED_ROW_SECRET_1", "val": 9.9}]).to_csv(
+        run_dir / "tables/misc_export.csv", index=False
+    )
+    # 文件名虽含 validation_results，但列名命中新增中文个体黑名单（患者id/门诊号）-> 强制屏蔽
+    pd.DataFrame([{"患者id": "PID_CN_999", "门诊号": "OUTPAT_888", "val": 1.2}]).to_csv(
+        run_dir / "tables/validation_results_with_pid.csv", index=False
+    )
+    Image.new("RGB", (600, 400), color=(240, 240, 245)).save(
+        run_dir / "figures/km.png", format="PNG", dpi=(300, 300)
+    )
+    (run_dir / "figures/km.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>', encoding="utf-8"
+    )
+    meta_path = run_dir / "run_meta.json"
+    meta_path.write_text(
+        json.dumps(
+            {
+                "run_id": "val_inc_1",
+                "tables": [
+                    "tables/validation_results.csv",
+                    "tables/misc_export.csv",
+                    "tables/validation_results_with_pid.csv",
+                ],
+                "figures": [{"id": "km", "png": "figures/km.png", "svg": "figures/km.svg"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    spec_inc = tmp_path / "spec_inc.json"
+    spec_inc.write_text(
+        json.dumps(
+            {
+                "project_title": "证据不足暂无法裁决测试",
+                "research_question": "样本量不足场景的诚实定性",
+                "verdict": "inconclusive",
+                "verdict_summary": "跨平台覆盖率偏低且有效事件数不足，暂无法裁决原假说是否成立。",
+                "confirmed_findings": [],
+                "exploratory_clues": [],
+                "negative_results": [],
+                "limitations_and_confounders": ["样本量与覆盖率均未达确证门槛"],
+                "wetlab_priorities": [],
+                "figure_notes": {"km": "置信区间宽，暂无法下结论"},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    out_inc = tmp_path / "out_inc"
+    rc = plotting.main(
+        [
+            "report",
+            "--runs",
+            str(meta_path),
+            "--summary-spec",
+            str(spec_inc),
+            "--output-dir",
+            str(out_inc),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    md = (out_inc / "report.md").read_text(encoding="utf-8")
+    html_text = (out_inc / "report.html").read_text(encoding="utf-8")
+
+    assert "证据不足 / 暂无法裁决" in md
+    assert "统计学不显著不自动等同于证明假说错误" in md
+    assert "## 5. 止损与补齐数据建议" in md
+    assert "暂不建议直接投入湿实验" in md
+    assert "badge-inconclusive" in html_text
+
+    # 白名单汇总表正常预览，非白名单表与含中文个体黑名单列的表均禁止行级预览
+    for txt in (md, html_text):
+        assert "1.05" in txt and "0.62" in txt
+        assert "UNLISTED_ROW_SECRET_1" not in txt
+        assert "PID_CN_999" not in txt
+        assert "OUTPAT_888" not in txt
+
+    # 验证重复 run_id 精确返回 DUPLICATE_RUN_ID
+    run2 = _create_valid_run(tmp_path / "run_dup_check")
+    run2_data = json.loads(run2.read_text(encoding="utf-8"))
+    run2_data["run_id"] = "val_inc_1"
+    run2.write_text(json.dumps(run2_data, ensure_ascii=False), encoding="utf-8")
+    capsys.readouterr()
+    rc_dup = plotting.main(
+        [
+            "report",
+            "--runs",
+            str(meta_path),
+            str(run2),
+            "--summary-spec",
+            str(spec_inc),
+            "--output-dir",
+            str(tmp_path / "out_dup_err"),
+            "--json",
+        ]
+    )
+    cap = capsys.readouterr()
+    assert rc_dup == 20
+    assert json.loads(cap.out)["error_code"] == "DUPLICATE_RUN_ID"
+
+
+def test_v011_p1_cohort_empty_patients_20_and_epv_minus_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """覆盖 P1-4 空有效患者返回 20/NO_VALID_PATIENTS 与 P1-5 EPV 扣除特征评分 1 自由度。"""
+    # 1) patient_id 全为空白 -> 返回 20 / NO_VALID_PATIENTS（绝不抛 KeyError）
+    empty_pid_csv = tmp_path / "empty_pid.csv"
+    empty_pid_csv.write_text(
+        "sample_id,patient_id,os_months,os_event\n"
+        "S1,,12.0,1\n"
+        "S2,   ,24.0,0\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    rc_empty = cohort.main(
+        [
+            "qc",
+            "--purpose",
+            "clinical_outcome",
+            "--metadata",
+            str(empty_pid_csv),
+            "--patient-col",
+            "patient_id",
+            "--endpoint-type",
+            "time_to_event",
+            "--time-col",
+            "os_months",
+            "--event-col",
+            "os_event",
+            "--output-dir",
+            str(tmp_path / "out_empty_pid"),
+            "--json",
+        ]
+    )
+    cap_e = capsys.readouterr()
+    assert rc_empty == 20
+    assert json.loads(cap_e.out)["error_code"] == "NO_VALID_PATIENTS"
+
+    # 2) binary: 10 阳性 10 阴性 -> max_covariates_epv10 == 0；20 阳性 20 阴性 -> == 1
+    bin10_csv = tmp_path / "bin10.csv"
+    pd.DataFrame(
+        {
+            "patient_id": [f"P{i:02d}" for i in range(1, 21)],
+            "met": [1] * 10 + [0] * 10,
+        }
+    ).to_csv(bin10_csv, index=False)
+    out_b10 = tmp_path / "out_b10"
+    assert (
+        cohort.main(
+            [
+                "qc",
+                "--purpose",
+                "clinical_outcome",
+                "--metadata",
+                str(bin10_csv),
+                "--patient-col",
+                "patient_id",
+                "--endpoint-type",
+                "binary",
+                "--event-col",
+                "met",
+                "--output-dir",
+                str(out_b10),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads((out_b10 / "qc_report.json").read_text(encoding="utf-8"))["max_covariates_epv10"] == 0
+
+    bin20_csv = tmp_path / "bin20.csv"
+    pd.DataFrame(
+        {
+            "patient_id": [f"P{i:02d}" for i in range(1, 41)],
+            "met": [1] * 20 + [0] * 20,
+        }
+    ).to_csv(bin20_csv, index=False)
+    out_b20 = tmp_path / "out_b20"
+    assert (
+        cohort.main(
+            [
+                "qc",
+                "--purpose",
+                "clinical_outcome",
+                "--metadata",
+                str(bin20_csv),
+                "--patient-col",
+                "patient_id",
+                "--endpoint-type",
+                "binary",
+                "--event-col",
+                "met",
+                "--output-dir",
+                str(out_b20),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads((out_b20 / "qc_report.json").read_text(encoding="utf-8"))["max_covariates_epv10"] == 1
+
+    # 3) time_to_event 20 事件 -> == 1；continuous 25 例 -> == 1
+    surv20_csv = tmp_path / "surv20.csv"
+    pd.DataFrame(
+        {
+            "patient_id": [f"P{i:02d}" for i in range(1, 26)],
+            "os_months": [float(i) for i in range(1, 26)],
+            "os_event": [1] * 20 + [0] * 5,
+            "sev": [float(i) * 0.5 for i in range(1, 26)],
+        }
+    ).to_csv(surv20_csv, index=False)
+    out_s20 = tmp_path / "out_s20"
+    assert (
+        cohort.main(
+            [
+                "qc",
+                "--purpose",
+                "clinical_outcome",
+                "--metadata",
+                str(surv20_csv),
+                "--patient-col",
+                "patient_id",
+                "--endpoint-type",
+                "time_to_event",
+                "--time-col",
+                "os_months",
+                "--event-col",
+                "os_event",
+                "--output-dir",
+                str(out_s20),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads((out_s20 / "qc_report.json").read_text(encoding="utf-8"))["max_covariates_epv10"] == 1
+
+    out_c25 = tmp_path / "out_c25"
+    assert (
+        cohort.main(
+            [
+                "qc",
+                "--purpose",
+                "clinical_outcome",
+                "--metadata",
+                str(surv20_csv),
+                "--patient-col",
+                "patient_id",
+                "--endpoint-type",
+                "continuous",
+                "--value-col",
+                "sev",
+                "--output-dir",
+                str(out_c25),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads((out_c25 / "qc_report.json").read_text(encoding="utf-8"))["max_covariates_epv10"] == 1

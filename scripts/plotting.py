@@ -113,18 +113,42 @@ INDIVIDUAL_TABLE_COLUMN_NAMES: frozenset[str] = frozenset(
         "住址",
         "住院号",
         "病案号",
+        "患者编号",
+        "样本编号",
+        "病例号",
+        "受试者编号",
+        "患者id",
+        "病人编号",
+        "门诊号",
+        "住院id",
     }
+)
+SUMMARY_TABLE_NAME_KEYWORDS: tuple[str, ...] = (
+    "validation_results",
+    "gene_matching_summary",
+    "pseudobulk",
+    "enrichment",
+    "cluster_markers",
+    "markers",
+    "qc_summary",
+    "summary_stats",
 )
 INDIVIDUAL_TABLE_PRIVACY_NOTE = (
     "（含患者个体级明细，按隐私隔离规则仅离线归档于本地 audit_bundle/tables/，主报告不展示行级明细）"
 )
+NON_SUMMARY_TABLE_PRIVACY_NOTE = (
+    "（未命中汇总统计表白名单，按隐私最小暴露原则仅离线归档于本地 audit_bundle/tables/，主报告不展示行级明细）"
+)
 
-ALLOWED_VERDICTS: frozenset[str] = frozenset({"confirmed", "exploratory", "negative_stop"})
+ALLOWED_VERDICTS: frozenset[str] = frozenset(
+    {"confirmed", "exploratory", "inconclusive", "negative_stop"}
+)
 
 VERDICT_LABELS: dict[str, str] = {
     "confirmed": "已确认发现（满足主验证前提）",
     "exploratory": "探索性线索（需在更大独立队列中进一步验证）",
-    "negative_stop": "诚实叫停（原假说在现有队列中不成立，不建议直接投入湿实验）",
+    "inconclusive": "证据不足 / 暂无法裁决（现有数据未获得可靠支持或不足以裁决，暂不建议直接投入湿实验）",
+    "negative_stop": "阴性止损（合格队列未支持或已排除预设有效效应，不建议直接投入湿实验）",
 }
 
 
@@ -540,8 +564,8 @@ def _validate_summary_spec(spec_path: Path) -> dict[str, Any]:
         raise PlottingError(
             exit_code=EXIT_DATA,
             error_code="INVALID_VERDICT",
-            reason=f"报告裁决字段 `verdict` 取值 `{verdict}` 非法，仅允许 confirmed、exploratory 或 negative_stop。",
-            suggestion="请将 `verdict` 设为 `confirmed`（已确认）、`exploratory`（探索线索）或 `negative_stop`（诚实叫停）。",
+            reason=f"报告裁决字段 `verdict` 取值 `{verdict}` 非法，仅允许 confirmed、exploratory、inconclusive 或 negative_stop。",
+            suggestion="请将 `verdict` 设为 `confirmed`（已确认）、`exploratory`（探索线索）、`inconclusive`（证据不足/暂无法裁决）或 `negative_stop`（阴性止损）。",
             details={"verdict": verdict},
         )
 
@@ -611,6 +635,24 @@ def _validate_summary_spec(spec_path: Path) -> dict[str, Any]:
                 reason=f"报告规范 `{field}` 第 {idx} 项格式非法，仅支持字符串或带 `text` 的对象。",
                 suggestion="请将该项改为字符串，或 `{ \"text\": \"...\", \"figure_ids\": [\"...\"] }` 对象。",
                 details={"field": field, "index": idx},
+            )
+
+    if verdict == "confirmed":
+        has_non_empty_confirmed = any(
+            (isinstance(x, str) and x.strip())
+            or (isinstance(x, dict) and isinstance(x.get("text"), str) and x["text"].strip())
+            for x in spec["confirmed_findings"]
+        )
+        if not has_non_empty_confirmed:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="CONFIRMED_WITHOUT_FINDINGS",
+                reason=(
+                    "报告规范将综合裁决设为 `confirmed`（已确认发现），但 `confirmed_findings` 中没有任何非空发现条目，"
+                    "会导致报告第 1 节与第 2 节自相矛盾。"
+                ),
+                suggestion="请至少填写 1 条满足验证门槛的核心发现，或将 `verdict` 调整为 `exploratory` / `negative_stop` 后重试。",
+                details={"verdict": verdict},
             )
 
     if len(spec["limitations_and_confounders"]) == 0:
@@ -686,9 +728,19 @@ def _load_and_validate_runs(
         allowed_roots = [rp.parent for rp, _ in parsed_runs] + [output_dir]
 
     validated_runs: list[dict[str, Any]] = []
+    seen_run_ids: set[str] = set()
     for run_idx, (rp, data) in enumerate(parsed_runs, 1):
         run_dir = rp.parent
         run_id = str(data.get("run_id") or f"run_{run_idx:02d}")
+        if run_id in seen_run_ids:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="DUPLICATE_RUN_ID",
+                reason=f"上游运行记录中检测到重复的 `run_id`（`{run_id}`），无法唯一区分不同队列的图表与底表来源。",
+                suggestion="请为每个上游 `run_meta.json` 设置唯一的 `run_id`（例如区分队列名称 `val_os_1`、`val_os_2`）后重新生成报告。",
+                details={"duplicate_run_id": run_id},
+            )
+        seen_run_ids.add(run_id)
 
         # 校验底表
         raw_tables = data.get("tables") or []
@@ -806,29 +858,55 @@ def _safe_copy_text_redacted(src: Path, dst: Path) -> None:
 
 
 def _inspect_table_for_report(path: Path, max_rows: int = 8) -> dict[str, Any]:
-    """检测底表是否为患者个体级明细；个体级表仅统计行数禁止行级预览，汇总表返回前 max_rows 行。"""
+    """汇总表白名单 + 个体列名黑名单双保险：仅明确汇总统计表且无个体列时允许预览，其余一律禁行级预览。"""
     if path.suffix.lower() not in {".csv", ".tsv"}:
-        return {"is_individual": False, "n_rows": None, "cols": [], "rows": []}
+        return {
+            "is_individual": False,
+            "is_whitelisted_summary": False,
+            "n_rows": None,
+            "cols": [],
+            "rows": [],
+        }
     sep = "\t" if path.suffix.lower() == ".tsv" else ","
     name_lower = path.name.lower()
     is_ind_by_name = any(tok in name_lower for tok in INDIVIDUAL_TABLE_FILENAME_TOKENS)
+    is_whitelisted_summary = any(kw in name_lower for kw in SUMMARY_TABLE_NAME_KEYWORDS)
     try:
         df_full = pd.read_csv(path, sep=sep, encoding="utf-8-sig")
     except Exception:
-        return {"is_individual": is_ind_by_name, "n_rows": None, "cols": [], "rows": []}
+        return {
+            "is_individual": is_ind_by_name,
+            "is_whitelisted_summary": is_whitelisted_summary and not is_ind_by_name,
+            "n_rows": None,
+            "cols": [],
+            "rows": [],
+        }
 
     n_rows = int(len(df_full))
     cols_lower = {str(c).strip().lower() for c in df_full.columns}
     is_ind_by_col = bool(cols_lower & INDIVIDUAL_TABLE_COLUMN_NAMES)
-    if is_ind_by_name or is_ind_by_col:
-        return {"is_individual": True, "n_rows": n_rows, "cols": [], "rows": []}
+    is_individual = is_ind_by_name or is_ind_by_col
+    if is_individual or not is_whitelisted_summary:
+        return {
+            "is_individual": is_individual,
+            "is_whitelisted_summary": False,
+            "n_rows": n_rows,
+            "cols": [],
+            "rows": [],
+        }
 
     head_df = df_full.head(max_rows)
     cols = [redact_text(str(c)) for c in head_df.columns]
     rows: list[list[str]] = []
     for _, row in head_df.iterrows():
         rows.append([redact_text("" if pd.isna(v) else str(v)) for v in row.tolist()])
-    return {"is_individual": False, "n_rows": n_rows, "cols": cols, "rows": rows}
+    return {
+        "is_individual": False,
+        "is_whitelisted_summary": True,
+        "n_rows": n_rows,
+        "cols": cols,
+        "rows": rows,
+    }
 
 
 def _normalize_finding_entries(
@@ -882,11 +960,26 @@ def _validate_finding_figure_refs(
     spec: dict[str, Any],
     validated_runs: list[dict[str, Any]],
 ) -> None:
-    """前置核验核心发现绑定的 figure_id 均存在于上游归档图表中，防止文字指向空图。"""
-    known_ids: set[str] = set()
+    """前置核验核心发现绑定的 figure_id 存在且无多队列重名歧义，防止文字指向空图或静默串图。"""
+    qualified_ids: set[str] = set()
+    bare_to_qualified: dict[str, list[str]] = {}
     for r in validated_runs:
+        run_id = str(r["run_id"])
         for f in r["figures"]:
-            known_ids.add(str(f["id"]))
+            raw_id = str(f["id"])
+            q_id = f"{run_id}:{raw_id}"
+            qualified_ids.add(q_id)
+            q_list = bare_to_qualified.setdefault(raw_id, [])
+            if q_id not in q_list:
+                q_list.append(q_id)
+
+    ambiguous_bare = {b: qs for b, qs in bare_to_qualified.items() if len(qs) > 1}
+    available_display = sorted(
+        {
+            *(q for qs in ambiguous_bare.values() for q in qs),
+            *(b for b, qs in bare_to_qualified.items() if len(qs) == 1),
+        }
+    )
 
     for field in ("confirmed_findings", "exploratory_clues", "negative_results"):
         for item in spec.get(field) or []:
@@ -898,41 +991,73 @@ def _validate_finding_figure_refs(
             if isinstance(item.get("figure_ids"), list):
                 refs.extend(str(x).strip() for x in item["figure_ids"] if str(x).strip())
             for fid in refs:
-                if fid not in known_ids:
+                if fid in qualified_ids:
+                    continue
+                if fid in ambiguous_bare:
+                    cands = ambiguous_bare[fid]
                     raise PlottingError(
                         exit_code=EXIT_DATA,
-                        error_code="UNKNOWN_FINDING_FIGURE",
+                        error_code="AMBIGUOUS_FIGURE_ID",
                         reason=(
-                            f"证据链核验失败：`{field}` 中引用的图表编号 `{fid}` "
-                            "不在上游已归档的图表列表中，无法实现图文对应。"
+                            f"证据链核验失败：多个上游分析均产出了同名图表编号 `{fid}`，"
+                            f"在 `{field}` 中直接引用裸编号会导致跨队列串图覆盖。"
                         ),
                         suggestion=(
-                            f"请将 `{field}` 中的 `figure_id`/`figure_ids` 修改为实际存在的图表编号"
-                            f"（当前可用：{', '.join(sorted(known_ids))}）。"
+                            f"请改用带运行前缀的限定编号精确绑定对应队列图表（当前可用：{', '.join(cands)}）。"
                         ),
-                        details={"field": field, "figure_id": fid, "available": sorted(known_ids)},
+                        details={"field": field, "figure_id": fid, "candidates": cands},
                     )
+                if fid in bare_to_qualified:
+                    continue
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="UNKNOWN_FINDING_FIGURE",
+                    reason=(
+                        f"证据链核验失败：`{field}` 中引用的图表编号 `{fid}` "
+                        "不在上游已归档的图表列表中，无法实现图文对应。"
+                    ),
+                    suggestion=(
+                        f"请将 `{field}` 中的 `figure_id`/`figure_ids` 修改为实际存在的图表编号"
+                        f"（当前可用：{', '.join(available_display)}）。"
+                    ),
+                    details={"field": field, "figure_id": fid, "available": available_display},
+                )
 
 
 def _prepare_findings_and_figures(
     spec: dict[str, Any],
     archived_figures: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """将核心发现与图表一一绑定并分配连续中文图号（图 1、图 2…），未显式绑定的图归入核心发现配套区。"""
+    """将核心发现与图表一一绑定并分配连续中文图号（图 1、图 2…），按 run_id:figure_id 索引防多队列串图。"""
     verdict = spec["verdict"].strip()
     is_stop = verdict == "negative_stop"
     figure_notes = spec.get("figure_notes") or {}
     figure_titles = spec.get("figure_titles") or {}
 
-    fig_by_id: dict[str, dict[str, Any]] = {}
-    for fig in archived_figures:
-        fid = str(fig["id"])
+    fig_by_key: dict[str, dict[str, Any]] = {}
+    bare_to_keys: dict[str, list[str]] = {}
+    ordered_keys: list[str] = []
+    for idx, fig in enumerate(archived_figures, 1):
+        run_id = str(fig.get("run_id") or f"run_{idx:02d}")
+        raw_id = str(fig["id"])
+        q_key = f"{run_id}:{raw_id}"
+        if q_key in fig_by_key:
+            q_key = f"{run_id}#{idx:02d}:{raw_id}"
         fig_copy = dict(fig)
-        fig_copy["display_title"] = str(figure_titles.get(fid) or fid).strip()
-        fig_copy["note"] = str(
-            figure_notes.get(fid) or "该图展示对应统计验证结果，可结合文末底表核对具体数值。"
+        fig_copy["qualified_id"] = q_key
+        fig_copy["display_title"] = str(
+            figure_titles.get(q_key) or figure_titles.get(raw_id) or raw_id
         ).strip()
-        fig_by_id[fid] = fig_copy
+        fig_copy["note"] = str(
+            figure_notes.get(q_key)
+            or figure_notes.get(raw_id)
+            or "该图展示对应统计验证结果，可结合文末底表核对具体数值。"
+        ).strip()
+        fig_by_key[q_key] = fig_copy
+        ordered_keys.append(q_key)
+        bare_to_keys.setdefault(raw_id, []).append(q_key)
+
+    unique_bare_to_key = {b: ks[0] for b, ks in bare_to_keys.items() if len(ks) == 1}
 
     findings: list[dict[str, Any]] = []
     confirmed = _normalize_finding_entries(
@@ -951,9 +1076,19 @@ def _prepare_findings_and_figures(
         findings.append(
             {
                 "category": "negative",
-                "category_label": "诚实叫停结论",
+                "category_label": "阴性止损结论",
                 "title": "",
-                "text": "暂无可靠阳性发现，原研究假说在现有公开队列中未能成立。",
+                "text": "暂无可靠阳性发现，合格公开队列未支持或已排除预设有效效应，原研究假说不成立，建议叫停止损。",
+                "figure_ids": [],
+            }
+        )
+    elif verdict == "inconclusive":
+        findings.append(
+            {
+                "category": "inconclusive",
+                "category_label": "证据不足 / 暂无法裁决",
+                "title": "",
+                "text": "现有公开队列数据未提供足够证据支持原假说（统计学不显著不自动等同于证明假说错误），暂无法裁决。",
                 "figure_ids": [],
             }
         )
@@ -976,34 +1111,35 @@ def _prepare_findings_and_figures(
     for entry in findings:
         attached: list[dict[str, Any]] = []
         for fid in entry["figure_ids"]:
-            if fid not in fig_by_id:
+            resolved_key = fid if fid in fig_by_key else unique_bare_to_key.get(fid)
+            if not resolved_key:
                 continue
-            if fid not in assigned_num:
-                assigned_num[fid] = next_num
+            if resolved_key not in assigned_num:
+                assigned_num[resolved_key] = next_num
                 next_num += 1
-            fig_obj = dict(fig_by_id[fid])
-            fig_obj["fig_num"] = assigned_num[fid]
+            fig_obj = dict(fig_by_key[resolved_key])
+            fig_obj["fig_num"] = assigned_num[resolved_key]
             attached.append(fig_obj)
         entry["figures"] = attached
 
     # 未显式绑定到具体某条发现的其余核心图，同样紧接在“1. 核心发现”中连续编号展示
     unlinked_figures: list[dict[str, Any]] = []
-    for fig in archived_figures:
-        fid = str(fig["id"])
-        if fid not in assigned_num:
-            assigned_num[fid] = next_num
+    for q_key in ordered_keys:
+        if q_key not in assigned_num:
+            assigned_num[q_key] = next_num
             next_num += 1
-            fig_obj = dict(fig_by_id[fid])
-            fig_obj["fig_num"] = assigned_num[fid]
+            fig_obj = dict(fig_by_key[q_key])
+            fig_obj["fig_num"] = assigned_num[q_key]
             unlinked_figures.append(fig_obj)
 
     return findings, unlinked_figures
 
 
 def _build_remaining_sections(spec: dict[str, Any]) -> list[tuple[str, list[str]]]:
-    """构造书面化中文报告第 2–5 节内容，支持 negative_stop 诚实叫停。"""
+    """构造书面化中文报告第 2–5 节内容，支持 inconclusive 与 negative_stop 裁决。"""
     verdict = spec["verdict"].strip()
     is_stop = verdict == "negative_stop"
+    is_inconclusive = verdict == "inconclusive"
 
     # 2. 证据可信度
     sec2: list[str] = [
@@ -1013,8 +1149,10 @@ def _build_remaining_sections(spec: dict[str, Any]) -> list[tuple[str, list[str]
         sec2.append("已通过预设独立队列验证与完整底表/图表证据链核验，数值可与文末复核底表逐项对照。")
     elif verdict == "exploratory":
         sec2.append("当前证据处于探索阶段（可能受样本量、亚群人数或单队列条件限制），尚不足以作为确证性结论。")
+    elif is_inconclusive:
+        sec2.append("现有数据因样本量、事件数、跨平台基因覆盖率或混杂条件限制，暂无法对原假说作出确证或证伪裁决（不显著不等同于已证明假说错误）。")
     else:
-        sec2.append("主验证结果不支持原假说或存在关键方法学限制，按科研诚实原则明确判定为阴性叫停，不强行包装显著性。")
+        sec2.append("合格独立队列主验证未支持或已排除预设有效效应，按科研诚实原则明确判定为阴性止损，不强行包装显著性。")
 
     # 3. 解释边界与局限
     sec3 = [str(x).strip() for x in spec["limitations_and_confounders"] if str(x).strip()]
@@ -1023,7 +1161,13 @@ def _build_remaining_sections(spec: dict[str, Any]) -> list[tuple[str, list[str]
     wetlab = [str(x).strip() for x in spec["wetlab_priorities"] if str(x).strip()]
     if is_stop:
         sec4 = [
-            "不建议直接投入湿实验验证原假说。当前公开队列证据未能支撑立项，建议先止损，避免消耗数月细胞或动物实验资源。"
+            "不建议直接投入湿实验验证原假说。当前合格公开队列证据未能支撑立项，建议直接叫停止损，避免消耗数月细胞或动物实验资源。"
+        ]
+        if wetlab:
+            sec4.extend(wetlab)
+    elif is_inconclusive:
+        sec4 = [
+            "暂不建议直接投入湿实验。现有公开数据不足以裁决原假说是否成立，盲目立项试错风险较高，应先补齐合格队列证据后再评估投入。"
         ]
         if wetlab:
             sec4.extend(wetlab)
@@ -1032,19 +1176,27 @@ def _build_remaining_sections(spec: dict[str, Any]) -> list[tuple[str, list[str]
     else:
         sec4 = ["当前阶段暂不建议直接展开大规模湿实验，建议先补充更大规模独立队列验证后再评估实验投入。"]
 
-    # 5. 后续建议 / 止损与转向建议
-    sec5_title = "5. 止损与转向建议" if is_stop else "5. 后续建议"
+    # 5. 后续建议 / 止损与补齐数据建议 / 止损与转向建议
     if is_stop:
+        sec5_title = "5. 止损与转向建议"
         sec5 = [
             "建议及时叫停原假说方向，不再围绕当前阴性目标追加资源投入。",
             "如需继续探索该疾病机制，可结合本次阴性排除的线索重新界定临床人群、取材组织或转向新的候选生物学方向。",
         ]
+    elif is_inconclusive:
+        sec5_title = "5. 止损与补齐数据建议"
+        sec5 = [
+            "在现有证据尚不足以裁决前，建议暂缓原假说的湿实验投入以控制试错成本。",
+            "请明确补齐合格外部队列条件（如足够事件数、匹配靶组织与治疗背景、跨平台基因覆盖率达标且无批次完全重合）后再重新检验。",
+        ]
     elif verdict == "exploratory":
+        sec5_title = "5. 后续建议"
         sec5 = [
             "优先收集满足样本量与临床背景一致性的独立外部队列进行预锁定验证，验证通过后再推进湿实验设计。",
             "请勿使用同一验证队列反复挑选基因或调整分组切点，防止过拟合导致假阳性。",
         ]
     else:
+        sec5_title = "5. 后续建议"
         sec5 = [
             "结合复核底包核对全部统计数值与样本损耗后，可按湿实验投入评估顺序推进验证实验。",
             "汇报或投稿时建议一并附上复核底包中的参数记录、数据来源与矢量图件，提升可重复性。",
@@ -1133,6 +1285,8 @@ def _render_markdown(
         )
         if tbl.get("is_individual"):
             lines.append(f"- {INDIVIDUAL_TABLE_PRIVACY_NOTE}")
+        elif not tbl.get("is_whitelisted_summary"):
+            lines.append(f"- {NON_SUMMARY_TABLE_PRIVACY_NOTE}")
         else:
             cols, rows = tbl["preview"]
             if cols and rows:
@@ -1186,11 +1340,13 @@ def _render_html(
     badge_class = {
         "confirmed": "badge-confirmed",
         "exploratory": "badge-exploratory",
+        "inconclusive": "badge-inconclusive",
         "negative_stop": "badge-stop",
     }[verdict]
     cat_badge_map = {
         "confirmed": "tag-confirmed",
         "exploratory": "tag-exploratory",
+        "inconclusive": "tag-inconclusive",
         "negative": "tag-negative",
     }
 
@@ -1239,6 +1395,8 @@ def _render_html(
         row_info = f" ｜ 记录行数：{tbl['n_rows']}" if tbl.get("n_rows") is not None else ""
         if tbl.get("is_individual"):
             tbl_html = f'        <p class="meta-line">{_esc(INDIVIDUAL_TABLE_PRIVACY_NOTE)}</p>'
+        elif not tbl.get("is_whitelisted_summary"):
+            tbl_html = f'        <p class="meta-line">{_esc(NON_SUMMARY_TABLE_PRIVACY_NOTE)}</p>'
         else:
             cols, rows = tbl["preview"]
             if cols and rows:
@@ -1315,6 +1473,7 @@ def _render_html(
     }}
     .badge-confirmed {{ background: #e8f6ef; color: #145a32; border: 1px solid #a9dfbf; }}
     .badge-exploratory {{ background: #fef9e7; color: #7d6608; border: 1px solid #f9e79f; }}
+    .badge-inconclusive {{ background: #eef2f6; color: #34495e; border: 1px solid #bfc9d4; }}
     .badge-stop {{ background: #fdedec; color: #922b21; border: 1px solid #f5b7b1; }}
     .card {{
       background: var(--card);
@@ -1358,6 +1517,7 @@ def _render_html(
     }}
     .tag-confirmed {{ background: #e8f6ef; color: #145a32; border: 1px solid #a9dfbf; }}
     .tag-exploratory {{ background: #fef9e7; color: #7d6608; border: 1px solid #f9e79f; }}
+    .tag-inconclusive {{ background: #eef2f6; color: #34495e; border: 1px solid #bfc9d4; }}
     .tag-negative {{ background: #fdedec; color: #922b21; border: 1px solid #f5b7b1; }}
     ul {{ margin: 0; padding-left: 20px; }}
     li {{ margin-bottom: 6px; }}
@@ -1542,6 +1702,7 @@ def cmd_report(args: argparse.Namespace) -> int:
                     "sha256": archived_sha,
                     "n_rows": table_info["n_rows"],
                     "is_individual": table_info["is_individual"],
+                    "is_whitelisted_summary": table_info["is_whitelisted_summary"],
                     "preview": (table_info["cols"], table_info["rows"]),
                 }
             )

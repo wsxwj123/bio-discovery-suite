@@ -344,7 +344,40 @@ def _clean_str(val: Any) -> str:
     return "" if s.lower() in MISSING_TOKENS else s
 
 
-def _read_table(path: Path, label: str) -> pd.DataFrame:
+DEFAULT_STR_ID_COLS: frozenset[str] = frozenset(
+    {
+        "patient_id",
+        "patient",
+        "case_id",
+        "submitter_id",
+        "sample_id",
+        "sample",
+        "sample_ids",
+        "geo_accession",
+        "matrix_id",
+        "matrix",
+        "matrix_path",
+        "barcode",
+        "cell_id",
+        "obs_name",
+        "group",
+        "batch",
+        "pair_id",
+        "cluster",
+        "cluster_id",
+        "louvain",
+        "leiden",
+        "cell_type",
+    }
+)
+
+
+def _read_table(
+    path: Path,
+    label: str,
+    *,
+    explicit_str_cols: list[str] | None = None,
+) -> pd.DataFrame:
     _assert_safe_input_path(path, label)
     if not path.is_file():
         raise SingleCellError(
@@ -354,16 +387,25 @@ def _read_table(path: Path, label: str) -> pd.DataFrame:
             suggestion=f"请核对{label}文件路径是否正确且文件存在后重试。",
             details={"path": str(path)},
         )
+    str_targets = set(DEFAULT_STR_ID_COLS)
+    for c in explicit_str_cols or []:
+        if c and c.strip():
+            str_targets.add(c.strip().lower())
+
     ext = path.suffix.lower()
     try:
         if ext in {".xlsx", ".xls"}:
-            return pd.read_excel(path)
+            header_df = pd.read_excel(path, nrows=0)
+            dtype_map = {col: str for col in header_df.columns if str(col).strip().lower() in str_targets}
+            return pd.read_excel(path, dtype=dtype_map or None)
         sep = "\t" if ext in {".tsv", ".tab"} else None
         if sep is None:
             with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
                 first_line = fh.readline()
             sep = "\t" if first_line.count("\t") > first_line.count(",") else ","
-        return pd.read_csv(path, sep=sep, encoding="utf-8-sig")
+        header_df = pd.read_csv(path, sep=sep, nrows=0, encoding="utf-8-sig")
+        dtype_map = {col: str for col in header_df.columns if str(col).strip().lower() in str_targets}
+        return pd.read_csv(path, sep=sep, encoding="utf-8-sig", dtype=dtype_map or None)
     except Exception as exc:
         raise SingleCellError(
             exit_code=EXIT_DATA,
@@ -540,7 +582,11 @@ def _load_inputs_with_dedup(
                 meta_by_patient[pid] = rd
 
     if input_path.is_file() and input_path.suffix.lower() in {".csv", ".tsv", ".tab"}:
-        manifest_df = _read_table(input_path, "多矩阵清单 manifest")
+        manifest_df = _read_table(
+            input_path,
+            "多矩阵清单 manifest",
+            explicit_str_cols=[c for c in (patient_col, group_col, batch_col, pair_col) if c],
+        )
         input_hashes.append({"path": str(input_path), "sha256": _sha256_file(input_path)})
         required_cols = {"matrix_id", "matrix_path", "patient_id"}
         missing_cols = sorted(required_cols - set(manifest_df.columns))
@@ -1601,11 +1647,80 @@ def _run_pseudobulk_de(
     n_ctrl = int(pb_meta.loc[pb_meta[group_col] == ctrl, "patient_id"].nunique())
     n_case = int(pb_meta.loc[pb_meta[group_col] == case, "patient_id"].nunique())
     n_unique_patients = int(pb_meta["patient_id"].nunique())
-    n_paired_patients = int((pb_meta.groupby("patient_id")[group_col].nunique() >= 2).sum())
+    paired_patient_ids = sorted(
+        str(pid)
+        for pid, grp_cnt in pb_meta.groupby("patient_id")[group_col].nunique().items()
+        if int(grp_cnt) >= 2
+    )
+    n_paired_patients = len(paired_patient_ids)
+
+    # R05：若同时存在 >=3 对跨组配对患者与单侧非配对患者（部分重叠），仅保留成对子集走配对设计，严禁混入非独立观测
+    if n_paired_patients >= 3 and n_unique_patients > n_paired_patients:
+        n_unpaired_dropped = n_unique_patients - n_paired_patients
+        pb_meta = pb_meta.loc[pb_meta["patient_id"].isin(paired_patient_ids)].copy()
+        pb_counts = pb_counts.loc[pb_meta.index].copy()
+        n_ctrl = int(pb_meta.loc[pb_meta[group_col] == ctrl, "patient_id"].nunique())
+        n_case = int(pb_meta.loc[pb_meta[group_col] == case, "patient_id"].nunique())
+        n_unique_patients = int(pb_meta["patient_id"].nunique())
+        warnings_list.append(
+            f"部分配对子集筛选提醒：检测到 {n_paired_patients} 例跨组配对患者与 {n_unpaired_dropped} 例单侧非配对患者并存，"
+            "为避免违背样本独立性假设，已自动仅保留成对患者子集运行配对差异分析（~ _bds_pair + _bds_group）。"
+        )
+
     batch_confounded = _is_batch_completely_confounded(pb_meta, group_col, batch_col)
+
+    # 在进入 PyDESeq2 之前前置评估配对设计的最终完整性，严禁跨组重复患者静默回退独立样本检验
+    paired_used = False
+    design_formula = "~ _bds_group"
+    effective_pair_col: str | None = None
+    pair_invalid_reason = ""
+    if pair_col:
+        if pair_col not in pb_meta.columns:
+            pair_invalid_reason = f"指定的配对列 `{pair_col}` 在目标亚群元数据中不存在"
+        else:
+            effective_pair_col = pair_col
+    elif n_paired_patients >= 3:
+        # 同一患者同时存在 control 与 case 样本（>=3 对）时自动以 patient_id 作为配对因子
+        effective_pair_col = "patient_id"
+
+    if effective_pair_col is not None:
+        pair_vals = pb_meta[effective_pair_col].map(_clean_str)
+        has_missing_pair = bool((pair_vals == "").any())
+        if has_missing_pair:
+            pair_invalid_reason = f"配对列 `{effective_pair_col}` 存在缺失值，无法构造完整配对设计"
+        else:
+            pb_pair_groups = pb_meta.assign(_tmp_pair=pair_vals)
+            pair_group_counts = pb_pair_groups.groupby("_tmp_pair")[group_col].nunique()
+            per_pair_group_sizes = pb_pair_groups.groupby(["_tmp_pair", group_col]).size()
+            n_complete_pairs = int((pair_group_counts == 2).sum())
+            n_unique_pairs = int(pair_vals.nunique())
+            all_pairs_complete = bool((pair_group_counts == 2).all()) and bool((per_pair_group_sizes == 1).all())
+            if all_pairs_complete and n_complete_pairs >= 3 and (len(pb_meta) - n_unique_pairs - 1) >= 2:
+                design_formula = "~ _bds_pair + _bds_group"
+                paired_used = True
+            else:
+                pair_invalid_reason = (
+                    f"配对列 `{effective_pair_col}` 未满足完整跨组配对要求"
+                    f"（完整跨组配对数 {n_complete_pairs} 对，需 >= 3 对且每对精确横跨对照组与病例组）"
+                )
 
     # 判断是否需要自动降级为 exploratory_only
     degrade_reasons: list[str] = []
+    if 0 < n_paired_patients < 3:
+        overlap_msg = (
+            f"目标亚群 `{target_celltype}` 中存在 {n_paired_patients} 例跨组重复患者，配对数不足 3 对，"
+            "既不能按独立样本检验也不满足配对 PyDESeq2 最少 3 对前提"
+        )
+        degrade_reasons.append(overlap_msg)
+        warnings_list.append(f"跨组重复患者降级提醒：{overlap_msg}，已自动降级为 exploratory_only 且不输出正式 P 值。")
+    elif n_paired_patients > 0 and not paired_used:
+        # P0-1 最终门禁：只要存在跨组重复患者且配对设计未真正生效，严禁回退 ~ _bds_group 独立样本 PyDESeq2
+        fallback_block_msg = (
+            f"目标亚群 `{target_celltype}` 存在 {n_paired_patients} 例跨组重复患者，"
+            f"但配对设计未能生效（{pair_invalid_reason or '配对条件不完整'}），严禁回退为独立样本检验"
+        )
+        degrade_reasons.append(fallback_block_msg)
+        warnings_list.append(f"配对完整性门禁降级提醒：{fallback_block_msg}，已降级为 exploratory_only 且不输出正式 P 值。")
     if n_ctrl < 3 or n_case < 3:
         degrade_reasons.append(
             f"目标亚群 `{target_celltype}` 内达标独立患者数不足（{ctrl} 组 {n_ctrl} 例，{case} 组 {n_case} 例，均需 >= 3 例）"
@@ -1676,27 +1791,8 @@ def _run_pseudobulk_de(
     design_meta["_bds_group"] = pd.Categorical(
         pb_meta[group_col].astype(str), categories=[ctrl, case], ordered=False
     )
-
-    paired_used = False
-    design_formula = "~ _bds_group"
-    effective_pair_col: str | None = None
-    if pair_col and pair_col in pb_meta.columns:
-        effective_pair_col = pair_col
-    elif n_paired_patients >= 2:
-        # 同一患者同时存在 control 与 case 样本（如癌/癌旁配对）时自动以 patient_id 作为配对因子
-        effective_pair_col = "patient_id"
-
-    if effective_pair_col is not None:
-        pair_vals = pb_meta[effective_pair_col].astype(str).str.strip()
-        valid_pairs = pair_vals[~pair_vals.str.lower().isin({"", "na", "nan", "none"})]
-        if len(valid_pairs) == len(pb_meta):
-            pair_group_counts = pb_meta.groupby(effective_pair_col)[group_col].nunique()
-            n_complete_pairs = int((pair_group_counts >= 2).sum())
-            n_unique_pairs = int(pb_meta[effective_pair_col].nunique())
-            if n_complete_pairs >= 2 and (len(pb_meta) - n_unique_pairs - 1) >= 2:
-                design_meta["_bds_pair"] = pb_meta[effective_pair_col].astype(str)
-                design_formula = "~ _bds_pair + _bds_group"
-                paired_used = True
+    if paired_used and effective_pair_col is not None:
+        design_meta["_bds_pair"] = pb_meta[effective_pair_col].map(_clean_str)
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -1982,15 +2078,15 @@ def _plot_cross_patient_signature(
     figures_dir: Path,
 ) -> dict[str, str]:
     apply_academic_style(font_size=10.0)
-    top_df = sig_df.loc[sig_df["selected"]].head(15).iloc[::-1]
-    if top_df.empty:
-        top_df = sig_df.head(10).iloc[::-1]
+    passed_df = sig_df.loc[sig_df["selected"]]
+    none_passed = passed_df.empty
+    top_df = sig_df.head(10).iloc[::-1] if none_passed else passed_df.head(15).iloc[::-1]
 
-    fig, ax = plt.subplots(figsize=(6.8, max(4.0, 0.36 * len(top_df) + 1.8)))
+    fig, ax = plt.subplots(figsize=(7.2, max(4.0, 0.36 * len(top_df) + 1.8)))
     bars = ax.barh(
         top_df["gene"].astype(str),
         top_df["median_patient_lfc"].astype(float),
-        color=ACADEMIC_PALETTE[0],
+        color="#95A5A6" if none_passed else ACADEMIC_PALETTE[0],
         alpha=0.88,
     )
     for bar, frac in zip(bars, top_df["patient_up_fraction"].astype(float), strict=True):
@@ -2003,17 +2099,24 @@ def _plot_cross_patient_signature(
             color="#2C3E50",
         )
     ax.set_xlabel("Median Within-Patient log2FC (Target vs Other)")
-    ax.set_ylabel("Consistent Signature Genes")
-    ax.set_title(
-        f"Cross-Patient Consistent Signature ({target_celltype}, >= {min_patient_fraction * 100:.0f}% pts)"
-    )
+    ax.set_ylabel("Candidate Genes" if none_passed else "Consistent Signature Genes")
+    if none_passed:
+        plot_title = (
+            f"No Gene Passed Cross-Patient Consistency "
+            f"({target_celltype}, >= {min_patient_fraction * 100:.0f}% pts) — Exploratory Candidates Only"
+        )
+        meta_title = f"No Gene Passed Cross-Patient Consistency ({target_celltype}, Exploratory Only)"
+    else:
+        plot_title = f"Cross-Patient Consistent Signature ({target_celltype}, >= {min_patient_fraction * 100:.0f}% pts)"
+        meta_title = f"Cross-Patient Consistent Signature ({target_celltype})"
+    ax.set_title(plot_title)
     fig.tight_layout()
 
     saved = save_figure(fig, figures_dir, "signature_consistency", formats=("png", "svg"), dpi=300)
     plt.close(fig)
     return {
         "id": "signature_consistency",
-        "title": f"Cross-Patient Consistent Signature ({target_celltype})",
+        "title": meta_title,
         "png": f"figures/{Path(saved['png']).name}",
         "svg": f"figures/{Path(saved['svg']).name}",
         "source_table": "tables/signature_genes.csv",
@@ -2039,8 +2142,12 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
     _assert_safe_input_path(input_path, "单细胞输入（--input）")
     _assert_safe_input_path(meta_path, "患者/样本元数据（--metadata）")
 
-    # 前置校验输入存在
-    meta_df = _read_table(meta_path, "患者/样本元数据")
+    # 前置校验输入存在（强制 ID/分组/批次/配对列按字符串读入，严禁吞掉前导零）
+    meta_df = _read_table(
+        meta_path,
+        "患者/样本元数据",
+        explicit_str_cols=[c for c in (args.patient_col, args.group_col, args.batch_col, args.pair_col) if c],
+    )
     markers_dict = _load_markers_dict(Path(args.markers_file) if args.markers_file else None)
     overrides = _load_annotation_overrides(Path(args.annotation_overrides) if args.annotation_overrides else None)
     gmt_path = Path(args.gmt) if args.gmt else None
