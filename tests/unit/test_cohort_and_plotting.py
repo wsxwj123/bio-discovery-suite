@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import gzip
+import hashlib
 import importlib.util
 import io
 import json
@@ -2150,3 +2152,119 @@ def test_v011_p1_cohort_empty_patients_20_and_epv_minus_one(
         == 0
     )
     assert json.loads((out_c25 / "qc_report.json").read_text(encoding="utf-8"))["max_covariates_epv10"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 7. v0.1.2 专项白盒单测：HTML Base64 PNG 内嵌与脱敏隔离
+# ---------------------------------------------------------------------------
+
+
+def test_v012_html_inline_png_not_corrupted_by_secret_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """脱敏规则仅作用于文本区，即使环境变量命中 PNG Base64 头部/内部子串也绝不损坏内嵌位图，且 manifest/md 零 Base64 膨胀。"""
+    meta_path = _create_valid_run(tmp_path / "run_inline_redact")
+    raw_png = (tmp_path / "run_inline_redact/figures/plot1.png").read_bytes()
+    b64_png = base64.b64encode(raw_png).decode("ascii")
+    mid_slice = b64_png[20:32]
+
+    # 故意将两个环境变量分别设为 PNG Base64 魔数头与内部片段，测试脱敏与位图隔离
+    monkeypatch.setenv("NCBI_API_KEY", "iVBORw0KGgo")
+    monkeypatch.setenv("OPENAI_API_KEY", mid_slice)
+
+    spec_path = tmp_path / "spec_inline_redact.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "project_title": f"脱敏隔离测试 iVBORw0KGgo {mid_slice}",
+                "research_question": "确认 Base64 图片字节流不受 redact_text 破坏",
+                "verdict": "exploratory",
+                "verdict_summary": f"文本中的密钥 {mid_slice} 应被脱敏，图片字节不得受损。",
+                "confirmed_findings": [],
+                "exploratory_clues": [{"title": "线索", "text": "见图 1。", "figure_id": "plot1"}],
+                "negative_results": [],
+                "limitations_and_confounders": ["单测样本"],
+                "wetlab_priorities": [],
+                "figure_notes": {"plot1": "图注中出现 iVBORw0KGgo 也应被脱敏"},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "out_inline_redact"
+    rc = plotting.main(
+        [
+            "report",
+            "--runs",
+            str(meta_path),
+            "--summary-spec",
+            str(spec_path),
+            "--output-dir",
+            str(out_dir),
+            "--json",
+        ]
+    )
+    assert rc == 0
+
+    html_text = (out_dir / "report.html").read_text(encoding="utf-8")
+    assert not re.search(r"<svg\b", html_text, re.I)
+
+    img_srcs = re.findall(r'<img\b[^>]*\bsrc="([^"]+)"', html_text, re.I)
+    assert len(img_srcs) == 1
+    assert img_srcs[0].startswith("data:image/png;base64,")
+    decoded = base64.b64decode(img_srcs[0].split(",", 1)[1], validate=True)
+    assert hashlib.sha256(decoded).hexdigest() == hashlib.sha256(raw_png).hexdigest()
+
+    # 去除合法内嵌图 src 后，整篇 HTML 文本中两个敏感值均已彻底脱敏
+    html_without_img_src = re.sub(
+        r'(<img\b[^>]*\bsrc=")data:image/png;base64,[A-Za-z0-9+/=]+(")',
+        r"\1<IMG_DATA>\2",
+        html_text,
+    )
+    assert "iVBORw0KGgo" not in html_without_img_src
+    assert mid_slice not in html_without_img_src
+    assert "[REDACTED]" in html_without_img_src
+
+    # bundle_manifest.json 与 report.md 不含 Base64 字符串且保持既定字段结构
+    manifest_raw = (out_dir / "audit_bundle/bundle_manifest.json").read_text(encoding="utf-8")
+    assert "data:image/png;base64," not in manifest_raw
+    assert b64_png[:24] not in manifest_raw
+    manifest = json.loads(manifest_raw)
+    assert len(manifest["figures"]) == 1
+    assert set(manifest["figures"][0].keys()) == {
+        "run_id",
+        "id",
+        "rel_png",
+        "rel_vector",
+        "vector_kind",
+        "png_sha256",
+        "vector_sha256",
+    }
+
+    md_text = (out_dir / "report.md").read_text(encoding="utf-8")
+    assert "data:image/png;base64," not in md_text
+    assert "audit_bundle/figures/" in md_text
+
+
+def test_v012_render_html_figure_card_rejects_non_png_data_uri() -> None:
+    """_render_html_figure_card 仅允许严格 ASCII Base64 PNG Data URI，拦截外链、SVG 内联与注入串。"""
+    fig = {
+        "id": "plot1",
+        "fig_num": 1,
+        "display_title": "测试图",
+        "note": "读图说明",
+        "rel_png": "audit_bundle/figures/r01_u_01_plot1.png",
+        "rel_vector": "audit_bundle/figures/r01_u_01_plot1.svg",
+    }
+    bad_uris = [
+        "",
+        "audit_bundle/figures/r01_u_01_plot1.png",
+        "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+        'data:image/png;base64,AAAA" onerror="alert(1)',
+    ]
+    for bad in bad_uris:
+        with pytest.raises(plotting.PlottingError) as ei:
+            plotting._render_html_figure_card(fig, bad)
+        assert ei.value.exit_code == 20
+        assert ei.value.error_code == "INVALID_INLINE_PNG_DATA_URI"
