@@ -208,10 +208,36 @@ jobs:
               lic_field = (dist.metadata.get("License") or "").strip()
 
               if not lic_expr and not classifiers and not lic_field:
+                  # PEP 639 packages (e.g. llvmlite wheels) may omit METADATA License headers
+                  # and ship the license solely under dist-info/LICENSE* or dist-info/licenses/*.
+                  lic_file_texts = []
+                  for f in dist.files or []:
+                      f_str = str(f).replace("\\", "/")
+                      if ".dist-info/" in f_str and (
+                          "/licenses/" in f_str.lower()
+                          or f.name.lower().startswith(("license", "copying"))
+                      ):
+                          try:
+                              lic_file_texts.append(
+                                  dist.locate_file(f).read_text(encoding="utf-8", errors="replace")
+                              )
+                          except OSError:
+                              continue
+                  if lic_file_texts:
+                      combined_lic = "\n".join(lic_file_texts)
+                      header_lic = "\n".join(combined_lic.splitlines()[:15])
+                      if has_strong_copyleft_text(header_lic):
+                          violations.append(f"{raw_name}: dist-info license file declares copyleft")
+                      elif not any(
+                          tok in combined_lic.upper()
+                          for tok in (*PERMISSIVE_OR_WEAK_TOKENS, "REDISTRIBUTION AND USE IN SOURCE", "PERMISSION IS HEREBY GRANTED")
+                      ):
+                          violations.append(f"{raw_name}: dist-info license file has unrecognized license")
+                      continue
                   missing_license.append(raw_name)
                   if norm not in MISSING_LICENSE_ALLOWLIST:
                       violations.append(
-                          f"{raw_name}: missing License-Expression, License Classifiers, and License metadata"
+                          f"{raw_name}: missing License-Expression, License Classifiers, License metadata, and dist-info license files"
                       )
                   continue
 
