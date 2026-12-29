@@ -1329,18 +1329,24 @@ def test_privacy_no_patient_id_leak_and_proxy_cred_redaction(
 
 def test_v011_r01_r03_r08_whitebox_logistic_coverage_and_empty_sig_plot(tmp_path: Path) -> None:
     """白盒验证小尺度逻辑回归单调 CI、全 NaN/全常数基因排除标签、空选中特征图标题。"""
-    # 1) R01: 极小尺度特征（std ~ 0.004）正向强关联 -> ci_lower <= or <= ci_upper 且 ci_lower > 1
+    # 1) R01 / P1-1: 极小尺度特征正向与负向强关联 -> 保留 log_or/log_ci/or_clipped，极小 OR 不抹零且单调
     n = 60
     x = np.linspace(-0.008, 0.008, n)
     y = np.array([0] * 26 + [0, 1, 0, 1, 0, 1, 0, 1] + [1] * 26, dtype=int)
-    or_val, ci_lo, ci_hi, pval, preds, used_l2 = val_mod._fit_logistic_robust(
-        y, pd.DataFrame({"signature_score": x})
-    )
-    assert not used_l2
-    assert ci_lo <= or_val <= ci_hi
-    assert ci_lo > 1.0
-    assert 0.0 <= pval < 0.05
-    assert preds.shape == (n,)
+    fit_pos = val_mod._fit_logistic_robust(y, pd.DataFrame({"signature_score": x}))
+    assert not fit_pos["used_l2_fallback"]
+    assert fit_pos["ci_lower"] <= fit_pos["or"] <= fit_pos["ci_upper"]
+    assert fit_pos["ci_lower"] > 1.0
+    assert fit_pos["or_clipped"] is True
+    assert fit_pos["log_or"] > 20.0
+    assert 0.0 <= fit_pos["p_value"] < 0.05
+    assert fit_pos["pred_probs"].shape == (n,)
+
+    # 强保护性负向关联：OR 远小于 1e-4 时不得被 round(4) 抹为 0.0
+    fit_neg = val_mod._fit_logistic_robust(1 - y, pd.DataFrame({"signature_score": x}))
+    assert fit_neg["or_clipped"] is True
+    assert fit_neg["log_or"] < -20.0
+    assert 0.0 < fit_neg["ci_lower"] <= fit_neg["or"] <= fit_neg["ci_upper"] < 1.0
 
     # 2) R03: 全 NaN 标注 all_missing_excluded，全常数标注 constant_excluded
     mat = pd.DataFrame(
@@ -1452,6 +1458,172 @@ def test_v011_r05_singlecell_partial_overlap_3pairs_plus_unpaired_subsets_to_pai
     assert pb["n_unique_patients"] == 3
     assert pb["n_pseudobulk_samples"] == 6
     assert any("部分配对子集筛选" in w for w in summary["warnings"])
+
+
+def test_v011_p0_singlecell_invalid_pair_col_with_overlap_never_falls_back_to_independent(
+    tmp_path: Path,
+) -> None:
+    """P0-1 / P1-3：存在跨组重复患者时显式传无效/含缺失 --pair-col 严禁回退独立 PyDESeq2；前导零 '01'/'1' 不合并。"""
+    rng = np.random.default_rng(606)
+    genes = ["COL1A1", "DCN", "CD3D", "CD3E", "MT-CO1"] + [f"HK{i:02d}" for i in range(1, 21)]
+    g_idx = {g: i for i, g in enumerate(genes)}
+
+    # 3 位跨组重复患者，刻意使用含前导零编号 "01"、"1"、"02"，且显式 bad_pair 存在缺失/断裂
+    specs = [
+        ("01", "control", "B1", "PAIR_A"),
+        ("01", "case", "B2", ""),  # 故意缺失 pair_id
+        ("1", "control", "B2", "PAIR_B"),
+        ("1", "case", "B1", "PAIR_B"),
+        ("02", "control", "B1", "PAIR_C"),
+        ("02", "case", "B2", "PAIR_C"),
+    ]
+    manifest_rows = []
+    meta_rows = []
+    for idx, (pid, grp, bat, bad_p) in enumerate(specs):
+        n_fib, n_t = 16, 10
+        tot = n_fib + n_t
+        m = rng.poisson(1.2, size=(len(genes), tot)).astype(np.int32)
+        for g in genes[5:]:
+            m[g_idx[g], :] = rng.poisson(14, size=tot)
+        m[g_idx["MT-CO1"], :] = rng.poisson(2, size=tot)
+        m[g_idx["COL1A1"], :n_fib] = rng.poisson(55, size=n_fib)
+        m[g_idx["DCN"], :n_fib] = rng.poisson(48, size=n_fib)
+        m[g_idx["CD3D"], n_fib:] = rng.poisson(55, size=n_t)
+        m[g_idx["CD3E"], n_fib:] = rng.poisson(48, size=n_t)
+        m_dir = _write_10x(tmp_path / f"m_{idx}", m, genes, [f"S{idx}_C{c}" for c in range(tot)])
+        manifest_rows.append(
+            {
+                "matrix_id": f"M{idx:02d}",
+                "matrix_path": str(m_dir),
+                "patient_id": pid,
+                "sample_ids": f"S{idx:02d}",
+                "group": grp,
+                "batch": bat,
+                "bad_pair": bad_p,
+            }
+        )
+        meta_rows.append(
+            {"patient_id": pid, "sample_id": f"S{idx:02d}", "group": grp, "batch": bat, "bad_pair": bad_p}
+        )
+
+    manifest_csv = tmp_path / "manifest_lead0.csv"
+    pd.DataFrame(manifest_rows).to_csv(manifest_csv, index=False)
+    meta_csv = tmp_path / "meta_lead0.csv"
+    pd.DataFrame(meta_rows).to_csv(meta_csv, index=False)
+
+    out_dir = tmp_path / "out_bad_pair"
+    proc = _run_cli(
+        "singlecell.py",
+        [
+            "run", "--input", str(manifest_csv), "--metadata", str(meta_csv), "--output-dir", str(out_dir),
+            "--target-celltype", "Fibroblast", "--group-col", "group", "--control-group", "control",
+            "--case-group", "case", "--patient-col", "patient_id", "--pair-col", "bad_pair",
+            "--batch-col", "batch", "--min-cells-per-patient", "5", "--seed", "42", "--json",
+        ],
+    )
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    summary = json.loads((out_dir / "scrna_agent_summary.json").read_text("utf-8"))
+    # P1-3: "01"、"1"、"02" 须保留为 3 位独立患者，不被整数吞零合并为 2 位
+    assert summary["dedup_and_attrition"]["initial_patients"] == 3
+    # P0-1: 跨组重复患者 + 缺失 --pair-col 严禁回退独立 PyDESeq2，须降级 exploratory_only
+    assert summary["pseudobulk"]["pseudobulk_mode"] == "exploratory_only"
+    assert not (out_dir / "tables/pseudobulk_de.csv").exists()
+    exp_df = pd.read_csv(out_dir / "tables/pseudobulk_exploratory.csv")
+    assert exp_df["pvalue"].isna().all() and exp_df["padj"].isna().all()
+    assert any("配对完整性门禁" in w or "回退" in w for w in summary["warnings"])
+
+
+def test_v011_p0_validation_post_filter_coverage_and_protective_model_auc(tmp_path: Path) -> None:
+    """P0-2 / P1-6：剔除基线转移样本后复核有效覆盖率（阻断）；保护性二分类统一用模型概率算 roc_auc 且保留 raw_score_auc。"""
+    rng = np.random.default_rng(707)
+
+    # 1) P0-2: 5 个特征基因里 4 个只在被剔除的初诊已转移样本有变异，在最终分析的 24 位非转移患者中全常数 -> 须返回 20
+    n_keep, n_drop = 24, 6
+    samples = [f"S{i:02d}" for i in range(1, n_keep + n_drop + 1)]
+    sig_genes = [f"SIG{i:02d}" for i in range(1, 6)]
+    bg_genes = [f"BG{i:02d}" for i in range(1, 16)]
+    all_genes = sig_genes + bg_genes
+    data = rng.normal(6.0, 0.7, size=(len(all_genes), len(samples)))
+    # SIG02..SIG05 在保留的 24 例里全为常数 5.0，仅在将被剔除的 6 例里加噪声
+    data[1:5, :n_keep] = 5.0
+    data[1:5, n_keep:] = rng.normal(9.0, 1.5, size=(4, n_drop))
+    mat_df = pd.DataFrame(data, index=all_genes, columns=samples)
+    mat_df.insert(0, "gene", mat_df.index)
+    mat_csv = tmp_path / "post_filter_const.csv"
+    mat_df.to_csv(mat_csv, index=False)
+
+    meta_csv = tmp_path / "post_filter_meta.csv"
+    pd.DataFrame(
+        {
+            "sample_id": samples,
+            "patient_id": [f"P{i:02d}" for i in range(1, len(samples) + 1)],
+            "met_5yr": ([0] * 12 + [1] * 12 + [1] * n_drop),
+            "baseline_met": ([0] * n_keep + [1] * n_drop),
+        }
+    ).to_csv(meta_csv, index=False)
+    sig_json = tmp_path / "sig5.json"
+    sig_json.write_text(json.dumps({"genes": sig_genes}), encoding="utf-8")
+
+    p_block = _run_cli(
+        "validation.py",
+        [
+            "run", "--matrix", str(mat_csv), "--metadata", str(meta_csv), "--signature", str(sig_json),
+            "--output-dir", str(tmp_path / "out_pf_block"), "--endpoint-type", "binary",
+            "--endpoint-name", "met_5yr", "--event-col", "met_5yr",
+            "--exclude-baseline-event-col", "baseline_met", "--json",
+        ],
+    )
+    assert p_block.returncode == 20
+    payload = json.loads(p_block.stdout)
+    assert payload["error_code"] == "INSUFFICIENT_GENE_COVERAGE"
+    assert payload["details"]["n_matched"] == 1
+
+    # 2) P1-6 + P1-1: 保护性负向关联二分类 -> 单/多因素 roc_auc 均 > 0.75，raw_score_auc < 0.25，含 log_or/log_ci/or_clipped
+    n_p = 80
+    samples_p = [f"SP{i:02d}" for i in range(1, n_p + 1)]
+    y_p = np.array([0] * 40 + [1] * 40, dtype=int)
+    # 高评分对应结局 0（强烈保护性负关联）
+    prot_sig = np.where(y_p == 1, -1.2, 1.2) + rng.normal(0.0, 0.5, size=n_p)
+    age_p = np.where(y_p == 1, 65.0, 45.0) + rng.normal(0.0, 6.0, size=n_p)
+    sig10 = [f"PSIG{i:02d}" for i in range(1, 11)]
+    mat_p = rng.normal(6.0, 0.5, size=(len(sig10) + len(bg_genes), n_p))
+    for i in range(len(sig10)):
+        mat_p[i, :] += prot_sig * 1.4
+    df_p = pd.DataFrame(mat_p, index=sig10 + bg_genes, columns=samples_p)
+    df_p.insert(0, "gene", df_p.index)
+    mat_p_csv = tmp_path / "prot_mat.csv"
+    df_p.to_csv(mat_p_csv, index=False)
+    meta_p_csv = tmp_path / "prot_meta.csv"
+    pd.DataFrame(
+        {
+            "sample_id": samples_p,
+            "patient_id": [f"PP{i:02d}" for i in range(1, n_p + 1)],
+            "relapse": y_p,
+            "age": np.round(age_p, 2),
+        }
+    ).to_csv(meta_p_csv, index=False)
+    sig10_json = tmp_path / "sig10.json"
+    sig10_json.write_text(json.dumps({"genes": sig10}), encoding="utf-8")
+
+    out_prot = tmp_path / "out_prot"
+    p_prot = _run_cli(
+        "validation.py",
+        [
+            "run", "--matrix", str(mat_p_csv), "--metadata", str(meta_p_csv), "--signature", str(sig10_json),
+            "--output-dir", str(out_prot), "--endpoint-type", "binary", "--endpoint-name", "relapse",
+            "--event-col", "relapse", "--covariates", "age", "--seed", "42", "--json",
+        ],
+    )
+    assert p_prot.returncode == 0, f"{p_prot.stdout}\n{p_prot.stderr}"
+    res_df = pd.read_csv(out_prot / "tables/validation_results.csv")
+    uv = res_df[res_df["model"] == "univariate_logistic"].iloc[0]
+    mv = res_df[res_df["model"] == "multivariate_logistic"].iloc[0]
+    assert float(uv["log_or"]) < 0.0 and float(uv["or"]) < 1.0
+    assert float(uv["roc_auc"]) > 0.80 and float(mv["roc_auc"]) > 0.85
+    assert float(uv["raw_score_auc"]) < 0.20 and float(mv["raw_score_auc"]) < 0.20
+    for col in ("log_or", "log_ci_lower", "log_ci_upper", "or_clipped", "raw_score_auc"):
+        assert col in res_df.columns
+
 
 
 

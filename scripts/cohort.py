@@ -2375,6 +2375,14 @@ def _qc_clinical_outcome(
     if patient_col and patient_col in meta_df.columns:
         non_empty_pids = meta_df[patient_col].dropna().astype(str).str.strip()
         n_patients = int(non_empty_pids[non_empty_pids != ""].nunique())
+        if n_patients == 0:
+            raise CohortError(
+                exit_code=EXIT_DATA,
+                error_code="NO_VALID_PATIENTS",
+                reason=f"临床元数据表的患者编号列 `{patient_col}` 全部为空，未检测到任何有效独立患者。",
+                suggestion="请补齐患者编号列（或检查 `--patient-col` 参数是否指向正确列名）后重新体检。",
+                details={"patient_col": patient_col},
+            )
     else:
         n_patients = int(len(meta_df))
 
@@ -2448,6 +2456,13 @@ def _qc_clinical_outcome(
             warnings.append(
                 f"检测到同患者重复记录，已按独立患者折叠 {n_dup_collapsed} 条重复行后再计算事件数与 EPV。"
             )
+        if dedup_df.empty:
+            raise CohortError(
+                exit_code=EXIT_DATA,
+                error_code="NO_VALID_PATIENTS",
+                reason="剔除缺失患者编号或缺失随访/事件的记录后，不存在任何有效独立患者，无法开展生存分析。",
+                suggestion="请检查患者编号列、随访时间列与事件列的完整性后重新体检。",
+            )
         n_complete = int(len(dedup_df))
         if n_complete < 2:
             raise CohortError(
@@ -2494,7 +2509,7 @@ def _qc_clinical_outcome(
             "n_events": n_events,
             "n_censored": n_censored,
             "all_events_no_censoring": n_censored == 0,
-            "max_covariates_epv10": n_events // 10,
+            "max_covariates_epv10": max(0, (n_events // 10) - 1),
             "covariates": covariates_summary,
             "warnings": warnings,
         }
@@ -2524,6 +2539,13 @@ def _qc_clinical_outcome(
             warnings.append(
                 f"检测到同患者重复记录，已按独立患者折叠 {n_dup_collapsed} 条重复行后再计算正负例与 EPV。"
             )
+        if dedup_bin.empty:
+            raise CohortError(
+                exit_code=EXIT_DATA,
+                error_code="NO_VALID_PATIENTS",
+                reason="剔除缺失患者编号或缺失结局的记录后，不存在任何有效独立患者，无法开展二分类回归。",
+                suggestion="请检查患者编号列与结局事件列的完整性后重新体检。",
+            )
         n_pos = int((dedup_bin["_event"] == 1).sum())
         n_neg = int((dedup_bin["_event"] == 0).sum())
         if n_pos == 0 or n_neg == 0:
@@ -2543,7 +2565,7 @@ def _qc_clinical_outcome(
             "n_positive": n_pos,
             "n_negative": n_neg,
             "minority_class_count": minority,
-            "max_covariates_epv10": minority // 10,
+            "max_covariates_epv10": max(0, (minority // 10) - 1),
             "covariates": covariates_summary,
             "warnings": warnings,
         }
@@ -2566,7 +2588,14 @@ def _qc_clinical_outcome(
         warnings.append(
             f"检测到同患者重复记录，已按独立患者折叠 {n_dup_collapsed} 条重复行后再统计连续临床指标。"
         )
-    vals = dedup_cont["_value"] if not dedup_cont.empty else pd.Series(dtype=float)
+    if dedup_cont.empty:
+        raise CohortError(
+            exit_code=EXIT_DATA,
+            error_code="NO_VALID_PATIENTS",
+            reason="剔除缺失患者编号或缺失数值的记录后，不存在任何有效独立患者，无法开展连续指标分析。",
+            suggestion="请检查患者编号列与连续结局数值列的完整性后重新体检。",
+        )
+    vals = dedup_cont["_value"]
     if len(vals) < 3 or float(vals.std(ddof=0)) <= 1e-12:
         raise CohortError(
             exit_code=EXIT_DATA,
@@ -2580,6 +2609,7 @@ def _qc_clinical_outcome(
         "value_col": val_col,
         "unique_patients": n_patients,
         "complete_records": int(len(vals)),
+        "max_covariates_epv10": max(0, (int(len(vals)) // 10) - 1),
         "mean": round(float(vals.mean()), 4),
         "std": round(float(vals.std(ddof=1)), 4),
         "min": round(float(vals.min()), 4),
