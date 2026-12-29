@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import html
 import importlib.metadata
@@ -73,6 +74,10 @@ URL_QUERY_SECRET_RE = re.compile(
 )
 URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s\"'<>]+@")
 PERCENT_HEX_RE = re.compile(r"%[0-9A-F]{2}")
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+PNG_DATA_URI_RE = re.compile(
+    r"^data:image/png;base64,(?=iVBORw0KGgo)(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"
+)
 
 INDIVIDUAL_TABLE_FILENAME_TOKENS: tuple[str, ...] = (
     "patient_scores",
@@ -408,10 +413,17 @@ def _assert_safe_write_target(path: Path, label: str) -> None:
     _check_no_symlink_components(path, label, must_exist=False, error_code="OUTPUT_SYMLINK_FORBIDDEN")
 
 
-def _write_text_utf8(path: Path, content: str, label: str | None = None) -> None:
+def _write_text_utf8(
+    path: Path,
+    content: str,
+    label: str | None = None,
+    *,
+    redact: bool = True,
+) -> None:
     _assert_safe_write_target(path, label or path.name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    normalized = redact_text(content).replace("\r\n", "\n")
+    text = redact_text(content) if redact else content
+    normalized = text.replace("\r\n", "\n")
     with path.open("w", encoding="utf-8", newline="\n") as fh:
         fh.write(normalized)
 
@@ -808,6 +820,19 @@ def _load_and_validate_runs(
                 )
 
             png_path = _validate_asset_file(str(png_ref), run_dir, allowed_roots, label=f"核心图 {fig_id} (PNG)")
+            with png_path.open("rb") as fh:
+                png_header = fh.read(len(PNG_MAGIC))
+            if png_header != PNG_MAGIC:
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="INVALID_PNG_FILE",
+                    reason=(
+                        f"证据链核验失败：核心图 `{fig_id}`（`{png_ref}`）不是合法的 PNG 位图文件"
+                        "（文件头与标准 PNG 魔数不匹配）。"
+                    ),
+                    suggestion="请确认上游已生成真实有效的 300 dpi PNG 位图文件（而非文本或其他格式伪装）后重试。",
+                    details={"figure_id": fig_id, "raw_ref": str(png_ref)},
+                )
             vec_path = _validate_asset_file(
                 str(vec_ref), run_dir, allowed_roots, label=f"核心图 {fig_id} ({vec_kind.upper()})"
             )
@@ -1310,22 +1335,45 @@ def _esc(val: Any) -> str:
     return html.escape(redact_text(str(val)), quote=True)
 
 
-def _render_html_figure_card(fig: dict[str, Any]) -> str:
+def _encode_png_data_uri(png_path: Path) -> str:
+    """将已通过安全门禁与落盘的 PNG 位图编码为单行 ASCII Base64 Data URI。"""
+    raw_bytes = png_path.read_bytes()
+    if not raw_bytes.startswith(PNG_MAGIC):
+        raise PlottingError(
+            exit_code=EXIT_DATA,
+            error_code="INVALID_PNG_FILE",
+            reason=f"归档核心图 `{png_path.name}` 不是合法的 PNG 位图文件（缺少标准 PNG 文件头）。",
+            suggestion="请确认归档 PNG 文件完整且未被损坏后重试。",
+            details={"filename": png_path.name},
+        )
+    b64_payload = base64.b64encode(raw_bytes).decode("ascii")
+    return f"data:image/png;base64,{b64_payload}"
+
+
+def _render_html_figure_card(fig: dict[str, Any], png_data_uri: str) -> str:
+    if not PNG_DATA_URI_RE.fullmatch(png_data_uri):
+        raise PlottingError(
+            exit_code=EXIT_DATA,
+            error_code="INVALID_INLINE_PNG_DATA_URI",
+            reason=f"核心图 `{fig.get('id', '')}` 的内联 Base64 Data URI 格式非法。",
+            suggestion="请确认归档目录中的 PNG 文件可读且未被损坏后重试。",
+            details={"figure_id": str(fig.get("id", ""))},
+        )
     num = fig["fig_num"]
     title = fig["display_title"]
     note = fig["note"]
-    # 严格相对路径 + URL 编码路径段以兼容中文和空格文件名，绝不内联 <svg>
-    rel_png_parts = [urllib.parse.quote(p) for p in Path(fig["rel_png"]).parts]
-    img_src = "/".join(rel_png_parts)
-    return (
-        '        <figure class="fig-card">\n'
-        f'          <img src="{html.escape(img_src, quote=True)}" alt="{_esc(f"图 {num}：{title}")}" />\n'
+    # 内嵌已通过安全校验与落盘的 PNG Base64 位图以实现单文件离线可看，绝不内联 <svg>；
+    # 仅对含动态字段的文本段执行 redact_text，避免脱敏规则误伤长 Base64 字节流与静态标签。
+    prefix = '        <figure class="fig-card">\n          <img src="'
+    suffix = redact_text(
+        f'" alt="{_esc(f"图 {num}：{title}")}" />\n'
         "          <figcaption>\n"
-        f"            <div class=\"fig-note\"><strong>图 {num}（{_esc(title)}）读图说明：</strong>{_esc(note)}</div>\n"
+        f'            <div class="fig-note"><strong>图 {num}（{_esc(title)}）读图说明：</strong>{_esc(note)}</div>\n'
         f'            <div class="meta-line">300 dpi 位图：{_esc(fig["rel_png"])} ｜ 可编辑矢量图：{_esc(fig["rel_vector"])}</div>\n'
         "          </figcaption>\n"
         "        </figure>"
     )
+    return f"{prefix}{png_data_uri}{suffix}"
 
 
 def _render_html(
@@ -1334,6 +1382,7 @@ def _render_html(
     unlinked_figures: list[dict[str, Any]],
     remaining_sections: list[tuple[str, list[str]]],
     archived_tables: list[dict[str, Any]],
+    png_data_uris: dict[str, str],
 ) -> str:
     """生成离线自包含、图文紧贴一一对应、全量 html.escape 转义防 XSS 的中文报告 HTML。"""
     verdict = spec["verdict"].strip()
@@ -1359,26 +1408,29 @@ def _render_html(
         )
         title_html = f'<span class="finding-title">{_esc(entry["title"])}</span>' if entry["title"] else ""
         ref_html = f'<span class="fig-ref">{_esc(fig_ref)}</span>' if fig_ref else ""
-        figs_html = "\n".join(_render_html_figure_card(f) for f in figs)
-        finding_blocks.append(
+        block_head = redact_text(
             '      <div class="finding-block">\n'
             '        <div class="finding-head">\n'
             f'          <span class="tag {tag_cls}">{_esc(entry["category_label"])}</span>'
             f"{title_html}{ref_html}\n"
             "        </div>\n"
             f'        <p class="finding-text">{_esc(entry["text"])}</p>\n'
-            + (f"{figs_html}\n" if figs_html else "")
-            + "      </div>"
         )
+        figs_html = "\n".join(
+            _render_html_figure_card(f, png_data_uris.get(f["rel_png"], "")) for f in figs
+        )
+        finding_blocks.append(block_head + (f"{figs_html}\n" if figs_html else "") + "      </div>")
 
     if unlinked_figures:
-        unlinked_html = "\n".join(_render_html_figure_card(f) for f in unlinked_figures)
-        finding_blocks.append(
+        unlinked_head = (
             '      <div class="finding-block">\n'
             '        <div class="finding-head"><span class="finding-title">配套核心图表与读图说明</span></div>\n'
-            f"{unlinked_html}\n"
-            "      </div>"
         )
+        unlinked_html = "\n".join(
+            _render_html_figure_card(f, png_data_uris.get(f["rel_png"], ""))
+            for f in unlinked_figures
+        )
+        finding_blocks.append(f"{unlinked_head}{unlinked_html}\n      </div>")
 
     section_cards: list[str] = []
     for title, bullets in remaining_sections:
@@ -1426,7 +1478,8 @@ def _render_html(
 
     generated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-    doc = f"""<!DOCTYPE html>
+    doc_head = redact_text(
+        f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
@@ -1562,9 +1615,11 @@ def _render_html(
 
     <section class="card">
       <h2>1. 核心发现</h2>
-      <p class="summary-lead"><strong>综合结论：</strong>{_esc(spec['verdict_summary'])}</p>
-{chr(10).join(finding_blocks)}
-    </section>
+      <p class="summary-lead"><strong>综合结论：</strong>{_esc(spec['verdict_summary'])}</p>"""
+    )
+
+    doc_tail = redact_text(
+        f"""    </section>
 
 {chr(10).join(section_cards)}
 
@@ -1580,7 +1635,8 @@ def _render_html(
 </body>
 </html>
 """
-    return redact_text(doc)
+    )
+    return f"{doc_head}\n{chr(10).join(finding_blocks)}\n{doc_tail}"
 
 
 def _collect_safe_environment_info(validated_runs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1669,6 +1725,7 @@ def cmd_report(args: argparse.Namespace) -> int:
 
     archived_tables: list[dict[str, Any]] = []
     archived_figures: list[dict[str, Any]] = []
+    inline_png_data_uris: dict[str, str] = {}
 
     for r in validated_runs:
         run_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", r["run_id"]).strip("_") or "run"
@@ -1716,11 +1773,13 @@ def cmd_report(args: argparse.Namespace) -> int:
             vec_dst = bundle_figures_dir / vec_name
             _safe_copy_text_redacted(png_src, png_dst)
             _safe_copy_text_redacted(vec_src, vec_dst)
+            rel_png = f"audit_bundle/figures/{png_name}"
+            inline_png_data_uris[rel_png] = _encode_png_data_uri(png_dst)
             archived_figures.append(
                 {
                     "run_id": r["run_id"],
                     "id": f["id"],
-                    "rel_png": f"audit_bundle/figures/{png_name}",
+                    "rel_png": rel_png,
                     "rel_vector": f"audit_bundle/figures/{vec_name}",
                     "vector_kind": f["vector_kind"],
                     "png_sha256": _sha256_file(png_dst),
@@ -1753,10 +1812,17 @@ def cmd_report(args: argparse.Namespace) -> int:
     findings, unlinked_figures = _prepare_findings_and_figures(spec, archived_figures)
     remaining_sections = _build_remaining_sections(spec)
     md_text = _render_markdown(spec, findings, unlinked_figures, remaining_sections, archived_tables)
-    html_text = _render_html(spec, findings, unlinked_figures, remaining_sections, archived_tables)
+    html_text = _render_html(
+        spec,
+        findings,
+        unlinked_figures,
+        remaining_sections,
+        archived_tables,
+        inline_png_data_uris,
+    )
 
     _write_text_utf8(report_md, md_text, label=report_md.name)
-    _write_text_utf8(report_html, html_text, label=report_html.name)
+    _write_text_utf8(report_html, html_text, label=report_html.name, redact=False)
 
     summary = {
         "ok": True,

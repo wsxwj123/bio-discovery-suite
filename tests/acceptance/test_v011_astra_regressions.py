@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
 import io
@@ -521,9 +522,13 @@ def test_r02_plotting_duplicate_figure_id_blocked_and_qualified_id_supported(
     html_text = (out_ok / "report.html").read_text(encoding="utf-8")
     html_imgs = re.findall(r'<img\b[^>]*\bsrc="([^"]+)"', html_text, re.I)
     assert len(html_imgs) >= 2, f"report.html 应至少包含两张配对图: {html_imgs}"
-    resolved_hashes = {
-        _sha256_file((out_ok / urllib.parse.unquote(src)).resolve()) for src in html_imgs
-    }
+    resolved_hashes = set()
+    for src in html_imgs:
+        assert src.startswith("data:image/png;base64,"), (
+            f"report.html 图片必须内联为 data:image/png;base64, 格式: {src[:80]!r}"
+        )
+        raw_bytes = base64.b64decode(src.split(",", 1)[1], validate=True)
+        resolved_hashes.add(hashlib.sha256(raw_bytes).hexdigest())
     assert hash_alpha in resolved_hashes and hash_beta in resolved_hashes, (
         "report.html 必须同时展示两个队列各自对应的图片，不得覆盖"
     )
