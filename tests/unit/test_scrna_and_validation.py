@@ -1322,3 +1322,136 @@ def test_privacy_no_patient_id_leak_and_proxy_cred_redaction(
     assert priv_pid not in p_val_bm.stdout and priv_pid not in p_val_bm.stderr
 
 
+# ---------------------------------------------------------------------------
+# 五、v0.1.1 白盒反例单测（R01 / R03 / R05 / R08）
+# ---------------------------------------------------------------------------
+
+
+def test_v011_r01_r03_r08_whitebox_logistic_coverage_and_empty_sig_plot(tmp_path: Path) -> None:
+    """白盒验证小尺度逻辑回归单调 CI、全 NaN/全常数基因排除标签、空选中特征图标题。"""
+    # 1) R01: 极小尺度特征（std ~ 0.004）正向强关联 -> ci_lower <= or <= ci_upper 且 ci_lower > 1
+    n = 60
+    x = np.linspace(-0.008, 0.008, n)
+    y = np.array([0] * 26 + [0, 1, 0, 1, 0, 1, 0, 1] + [1] * 26, dtype=int)
+    or_val, ci_lo, ci_hi, pval, preds, used_l2 = val_mod._fit_logistic_robust(
+        y, pd.DataFrame({"signature_score": x})
+    )
+    assert not used_l2
+    assert ci_lo <= or_val <= ci_hi
+    assert ci_lo > 1.0
+    assert 0.0 <= pval < 0.05
+    assert preds.shape == (n,)
+
+    # 2) R03: 全 NaN 标注 all_missing_excluded，全常数标注 constant_excluded
+    mat = pd.DataFrame(
+        {
+            "S1": [1.0, np.nan, 5.0, 2.0, 3.0, 4.0, 5.0],
+            "S2": [2.0, np.nan, 5.0, 3.0, 4.0, 5.0, 6.0],
+            "S3": [3.0, np.nan, 5.0, 4.0, 5.0, 6.0, 7.0],
+        },
+        index=["G_OK1", "G_NAN", "G_CONST", "G_OK2", "G_OK3", "G_OK4", "G_OK5"],
+    )
+    summary_df, matched, cov_info, _ = val_mod._match_signature_with_thresholds(
+        mat,
+        ["G_OK1", "G_NAN", "G_CONST", "G_OK2", "G_OK3", "G_OK4", "G_OK5"],
+        min_coverage=0.3,
+        min_matched_genes=5,
+    )
+    by_gene = summary_df.set_index("signature_gene")
+    assert bool(by_gene.loc["G_NAN", "matched"]) is False
+    assert by_gene.loc["G_NAN", "match_method"] == "all_missing_excluded"
+    assert bool(by_gene.loc["G_CONST", "matched"]) is False
+    assert by_gene.loc["G_CONST", "match_method"] == "constant_excluded"
+    assert cov_info["n_matched"] == 5
+    assert set(matched) == {"G_OK1", "G_OK2", "G_OK3", "G_OK4", "G_OK5"}
+
+    # 3) R08: singlecell 全部基因 selected=False 时图标题诚实标注未通过跨患者门槛
+    sig_df = pd.DataFrame(
+        {
+            "gene": ["G1", "G2", "G3"],
+            "selected": [False, False, False],
+            "median_patient_lfc": [0.1, 0.05, 0.02],
+            "patient_up_fraction": [0.2, 0.1, 0.0],
+        }
+    )
+    fig_dir = tmp_path / "figs_none_passed"
+    fig_info = sc_mod._plot_cross_patient_signature(sig_df, "Fibroblast", 0.6, fig_dir)
+    assert "No Gene Passed Cross-Patient Consistency" in fig_info["title"]
+    svg_text = (fig_dir / Path(fig_info["svg"]).name).read_text(encoding="utf-8")
+    assert "No Gene Passed Cross-Patient Consistency" in svg_text
+
+
+def test_v011_r05_singlecell_partial_overlap_3pairs_plus_unpaired_subsets_to_paired(
+    tmp_path: Path,
+) -> None:
+    """R05：当存在 >=3 对跨组配对患者且混有单侧非配对患者时，自动裁剪为纯配对子集跑配对 PyDESeq2。"""
+    rng = np.random.default_rng(505)
+    up_genes = [f"UPG{i:02d}" for i in range(1, 11)]
+    dn_genes = [f"DNG{i:02d}" for i in range(1, 7)]
+    hk_genes = [f"HK{i:02d}" for i in range(1, 21)]
+    genes = ["COL1A1", "DCN", "CD3D", "CD3E", "MT-CO1"] + up_genes + dn_genes + hk_genes
+    g_idx = {g: i for i, g in enumerate(genes)}
+
+    blocks = []
+    obs_rows = []
+    # 3 对完整配对患者（P1, P2, P3）+ 2 例单侧非配对患者（P_CTRL_ONLY, P_CASE_ONLY）
+    pairs = [
+        ("P1", "control", "B1"),
+        ("P1", "case", "B2"),
+        ("P2", "control", "B2"),
+        ("P2", "case", "B1"),
+        ("P3", "control", "B1"),
+        ("P3", "case", "B2"),
+        ("P_CTRL_ONLY", "control", "B1"),
+        ("P_CASE_ONLY", "case", "B2"),
+    ]
+    for pid, grp, bat in pairs:
+        n_fib, n_t = 16, 10
+        tot = n_fib + n_t
+        m = rng.poisson(1.2, size=(tot, len(genes))).astype(np.float32)
+        for g in hk_genes:
+            m[:, g_idx[g]] = rng.poisson(14, size=tot)
+        m[:, g_idx["MT-CO1"]] = rng.poisson(2, size=tot)
+        m[:n_fib, g_idx["COL1A1"]] = rng.poisson(55, size=n_fib)
+        m[:n_fib, g_idx["DCN"]] = rng.poisson(48, size=n_fib)
+        for g in up_genes:
+            m[:n_fib, g_idx[g]] = rng.poisson(46 if grp == "case" else 5, size=n_fib)
+        for g in dn_genes:
+            m[:n_fib, g_idx[g]] = rng.poisson(5 if grp == "case" else 42, size=n_fib)
+        m[n_fib:, g_idx["CD3D"]] = rng.poisson(55, size=n_t)
+        m[n_fib:, g_idx["CD3E"]] = rng.poisson(48, size=n_t)
+        blocks.append(sparse.csr_matrix(m))
+        for c in range(tot):
+            obs_rows.append({"cell_id": f"{pid}_{grp}_C{c:03d}", "patient_id": pid, "group": grp, "batch": bat})
+
+    h5ad_path = tmp_path / "partial_3pairs.h5ad"
+    ad.AnnData(
+        X=sparse.vstack(blocks, format="csr"),
+        obs=pd.DataFrame(obs_rows).set_index("cell_id"),
+        var=pd.DataFrame(index=genes),
+    ).write_h5ad(h5ad_path)
+    meta_csv = tmp_path / "meta.csv"
+    pd.DataFrame([{"patient_id": p} for p in sorted({x[0] for x in pairs})]).to_csv(meta_csv, index=False)
+
+    out_dir = tmp_path / "out_partial_3pairs"
+    proc = _run_cli(
+        "singlecell.py",
+        [
+            "run", "--input", str(h5ad_path), "--metadata", str(meta_csv), "--output-dir", str(out_dir),
+            "--target-celltype", "Fibroblast", "--group-col", "group", "--control-group", "control",
+            "--case-group", "case", "--patient-col", "patient_id", "--batch-col", "batch",
+            "--min-cells-per-patient", "5", "--seed", "42", "--json",
+        ],
+    )
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    summary = json.loads((out_dir / "scrna_agent_summary.json").read_text("utf-8"))
+    pb = summary["pseudobulk"]
+    assert pb["pseudobulk_mode"] == "pydeseq2"
+    assert pb["paired_design_used"] is True
+    assert pb["design_formula"] == "~ _bds_pair + _bds_group"
+    assert pb["n_unique_patients"] == 3
+    assert pb["n_pseudobulk_samples"] == 6
+    assert any("部分配对子集筛选" in w for w in summary["warnings"])
+
+
+

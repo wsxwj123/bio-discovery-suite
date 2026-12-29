@@ -304,7 +304,7 @@ python scripts/singlecell.py run \
   --metadata bio-output/sc_metadata.csv \
   --output-dir bio-output/scrna \
   --cluster-method louvain \
-  --target-celltype Macrophage \
+  --target-celltype Myeloid \
   --group-col group \
   --control-group primary \
   --case-group metastasis \
@@ -316,7 +316,7 @@ python scripts/singlecell.py run \
   --json
 ```
 
-> 说明：默认采用纯 BSD 协议的 `networkx` Louvain 聚类，全程保持稀疏矩阵，普通电脑也能流畅处理超过 10 万个细胞。当目标亚群中任一组独立患者不足 3 例，或分组与批次完全重合时，脚本会自动转入探索描述模式（退出码 `0`），只输出图谱与倍数趋势，不输出容易误导人的 P 值。
+> 说明：默认采用纯 BSD 协议的 `networkx` Louvain 聚类，全程保持稀疏矩阵，普通电脑也能流畅处理超过 10 万个细胞。内置默认标志基因表覆盖常见细胞大类（如 `Myeloid`、`T_cell`、`Fibroblast` 等）；如需注释细分亚群（如巨噬细胞 `Macrophage`），请通过 `--markers-file` 提供对应标志基因 JSON。当目标亚群中任一组独立患者不足 3 例，或分组与批次完全重合时，脚本会自动转入探索描述模式（退出码 `0`），只输出图谱与倍数趋势，不输出容易误导人的 P 值。
 
 #### 3) `scripts/validation.py`：跨平台覆盖率核查与三类临床终点验证
 

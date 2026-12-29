@@ -54,7 +54,7 @@ def test_pyproject_toml_pep621_and_permissive_only() -> None:
 
     # Python 3.10 兼容解析：检查核心字段与依赖声明
     assert 'name = "bio-discovery-suite"' in raw
-    assert 'version = "0.1.0"' in raw
+    assert 'version = "0.1.1"' in raw
     assert 'license = "MIT"' in raw
     assert 'requires-python = ">=3.10"' in raw
     assert "pydeseq2>=0.5.0,<0.7.0" in raw
@@ -1591,3 +1591,263 @@ def test_download_duplicate_filenames_deduped_and_posix_screen_permissions(
     assert rc_sc == 0
     if os.name == "posix":
         assert (os.stat(sc_out / "screening_result.json").st_mode & 0o777) == 0o600
+
+
+# ---------------------------------------------------------------------------
+# 6. v0.1.1 专项回归单测（R02 / R04-cohort / R06 / R08）
+# ---------------------------------------------------------------------------
+
+
+def test_v011_r02_plotting_ambiguous_bare_id_and_qualified_binding(tmp_path: Path) -> None:
+    """R02：多 run 重名 figure_id 裸引用返回 AMBIGUOUS_FIGURE_ID，限定 ID 精准绑定互不覆盖。"""
+    def _mk_run(d: Path, run_id: str, rgb: tuple[int, int, int]) -> Path:
+        (d / "tables").mkdir(parents=True)
+        (d / "figures").mkdir(parents=True)
+        pd.DataFrame([{"metric": "HR", "value": 1.5}]).to_csv(d / "tables/res.csv", index=False)
+        Image.new("RGB", (600, 400), color=rgb).save(d / "figures/km.png", format="PNG", dpi=(300, 300))
+        (d / "figures/km.svg").write_text(
+            f'<svg xmlns="http://www.w3.org/2000/svg"><text>{run_id}</text></svg>', encoding="utf-8"
+        )
+        mp = d / "run_meta.json"
+        mp.write_text(
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "tables": ["tables/res.csv"],
+                    "figures": [{"id": "km_OS", "png": "figures/km.png", "svg": "figures/km.svg"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return mp
+
+    m1 = _mk_run(tmp_path / "r1", "cohort_a", (210, 50, 50))
+    m2 = _mk_run(tmp_path / "r2", "cohort_b", (40, 80, 210))
+
+    spec_ambig = tmp_path / "spec_ambig.json"
+    spec_ambig.write_text(
+        json.dumps(
+            {
+                "project_title": "重名图拦截",
+                "research_question": "检验裸 ID 歧义拦截",
+                "verdict": "confirmed",
+                "verdict_summary": "双队列",
+                "confirmed_findings": [{"text": "发现 1", "figure_id": "km_OS"}],
+                "exploratory_clues": [],
+                "negative_results": [],
+                "limitations_and_confounders": ["局限"],
+                "wetlab_priorities": ["复核"],
+                "figure_notes": {},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    out_ambig = tmp_path / "out_ambig"
+    rc_ambig = plotting.main(
+        [
+            "report",
+            "--runs",
+            str(m1),
+            str(m2),
+            "--summary-spec",
+            str(spec_ambig),
+            "--output-dir",
+            str(out_ambig),
+            "--json",
+        ]
+    )
+    assert rc_ambig == 20
+    assert not (out_ambig / "report.md").exists()
+
+    spec_ok = tmp_path / "spec_ok.json"
+    spec_ok.write_text(
+        json.dumps(
+            {
+                "project_title": "限定图号绑定",
+                "research_question": "检验限定 ID 独立配对",
+                "verdict": "confirmed",
+                "verdict_summary": "双队列独立成立",
+                "confirmed_findings": [
+                    {"text": "发现 A", "figure_id": "cohort_a:km_OS"},
+                    {"text": "发现 B", "figure_id": "cohort_b:km_OS"},
+                ],
+                "exploratory_clues": [],
+                "negative_results": [],
+                "limitations_and_confounders": ["局限"],
+                "wetlab_priorities": ["复核"],
+                "figure_titles": {
+                    "cohort_a:km_OS": "队列 A 生存曲线",
+                    "cohort_b:km_OS": "队列 B 生存曲线",
+                },
+                "figure_notes": {
+                    "cohort_a:km_OS": "说明 A",
+                    "cohort_b:km_OS": "说明 B",
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    out_ok = tmp_path / "out_ok"
+    rc_ok = plotting.main(
+        [
+            "report",
+            "--runs",
+            str(m1),
+            str(m2),
+            "--summary-spec",
+            str(spec_ok),
+            "--output-dir",
+            str(out_ok),
+            "--json",
+        ]
+    )
+    assert rc_ok == 0
+    md = (out_ok / "report.md").read_text(encoding="utf-8")
+    assert "队列 A 生存曲线" in md and "队列 B 生存曲线" in md
+    assert "说明 A" in md and "说明 B" in md
+
+
+def test_v011_r04_r06_r08_cohort_patient_epv_conflict_leading_zero_and_no_echo(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R04/R06/R08：前导零保留、去重患者 EPV、同患者冲突拦截、NaN/inf 拦截与非法文本零回显。"""
+    # 1) 前导零保留 + 重复患者一致折叠
+    clin_csv = tmp_path / "clin_dedup.csv"
+    clin_csv.write_text(
+        "sample_id,patient_id,os_months,os_event\n"
+        + "".join(f"SA{i},01,12.0,1\n" for i in range(1, 15))
+        + "SB1,1,24.0,0\n",
+        encoding="utf-8",
+    )
+    out_dedup = tmp_path / "out_dedup"
+    rc_d = cohort.main(
+        [
+            "qc",
+            "--purpose",
+            "clinical_outcome",
+            "--metadata",
+            str(clin_csv),
+            "--patient-col",
+            "patient_id",
+            "--endpoint-type",
+            "time_to_event",
+            "--time-col",
+            "os_months",
+            "--event-col",
+            "os_event",
+            "--output-dir",
+            str(out_dedup),
+            "--json",
+        ]
+    )
+    assert rc_d == 0
+    rep = json.loads((out_dedup / "qc_report.json").read_text(encoding="utf-8"))
+    assert rep["unique_patients"] == 2
+    assert rep["n_events"] == 1
+    assert rep["max_covariates_epv10"] == 0
+
+    # 2) 同患者结局冲突 -> 20（且不泄露患者原值）
+    conflict_csv = tmp_path / "clin_conflict.csv"
+    conflict_csv.write_text(
+        "patient_id,os_months,os_event\n"
+        "SECRET_PID_42,12.0,1\n"
+        "SECRET_PID_42,12.0,0\n"
+        "P2,24.0,0\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    rc_c = cohort.main(
+        [
+            "qc",
+            "--purpose",
+            "clinical_outcome",
+            "--metadata",
+            str(conflict_csv),
+            "--patient-col",
+            "patient_id",
+            "--endpoint-type",
+            "time_to_event",
+            "--time-col",
+            "os_months",
+            "--event-col",
+            "os_event",
+            "--output-dir",
+            str(tmp_path / "out_conflict"),
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc_c == 20
+    assert "SECRET_PID_42" not in captured.out
+    assert "SECRET_PID_42" not in captured.err
+
+    # 3) 非法二分类值零回显
+    bad_bin = tmp_path / "bad_bin.csv"
+    bad_bin.write_text(
+        "patient_id,met\nP1,0\nP2,1\nP3,FREE_TEXT_PRIVACY_NOTE\n", encoding="utf-8"
+    )
+    capsys.readouterr()
+    rc_b = cohort.main(
+        [
+            "qc",
+            "--purpose",
+            "clinical_outcome",
+            "--metadata",
+            str(bad_bin),
+            "--patient-col",
+            "patient_id",
+            "--endpoint-type",
+            "binary",
+            "--event-col",
+            "met",
+            "--output-dir",
+            str(tmp_path / "out_bad_bin"),
+            "--json",
+        ]
+    )
+    cap_b = capsys.readouterr()
+    assert rc_b == 20
+    assert "FREE_TEXT_PRIVACY_NOTE" not in cap_b.out
+    assert "FREE_TEXT_PRIVACY_NOTE" not in cap_b.err
+
+    # 4) 含 NaN / inf 的整数矩阵判定 is_raw_integer_counts 为 False
+    df_nan = pd.DataFrame({"S1": [10.0, np.nan], "S2": [20.0, 30.0]}, index=["G1", "G2"])
+    is_cnt, stats = cohort._check_matrix_is_raw_counts(df_nan)
+    assert is_cnt is False and stats["has_non_finite"] is True and stats["n_nan"] == 1
+
+    # 5) confirmed 空发现拦截
+    meta_ok = _create_valid_run(tmp_path / "run_empty_conf")
+    bad_conf = tmp_path / "bad_conf.json"
+    bad_conf.write_text(
+        json.dumps(
+            {
+                "project_title": "空发现校验",
+                "research_question": "校验 confirmed 不可无发现",
+                "verdict": "confirmed",
+                "verdict_summary": "矛盾",
+                "confirmed_findings": ["   "],
+                "exploratory_clues": [],
+                "negative_results": [],
+                "limitations_and_confounders": ["局限"],
+                "wetlab_priorities": [],
+                "figure_notes": {},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    rc_conf = plotting.main(
+        [
+            "report",
+            "--runs",
+            str(meta_ok),
+            "--summary-spec",
+            str(bad_conf),
+            "--output-dir",
+            str(tmp_path / "out_bad_conf"),
+            "--json",
+        ]
+    )
+    assert rc_conf == 20

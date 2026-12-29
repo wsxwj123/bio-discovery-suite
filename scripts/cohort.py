@@ -595,6 +595,8 @@ def _parse_geo_series_matrix(path: Path) -> tuple[list[dict[str, Any]], list[str
                 val = parts[1].strip().strip('"') if len(parts) > 1 else ""
                 if key not in series_meta:
                     series_meta[key] = val
+                elif key == "Series_type" and val:
+                    series_meta[key] = f"{series_meta[key]} ; {val}"
             elif stripped.startswith("!Sample_"):
                 parts = stripped.split("\t")
                 key = parts[0].lstrip("!")
@@ -605,6 +607,12 @@ def _parse_geo_series_matrix(path: Path) -> tuple[list[dict[str, Any]], list[str
                     sample_fields[key] = vals
 
     cohort_id = series_meta.get("Series_geo_accession", path.stem)
+    series_type_lower = series_meta.get("Series_type", "").lower()
+    inferred_data_type = (
+        "rnaseq_normalized"
+        if ("high throughput sequencing" in series_type_lower or "rna-seq" in series_type_lower)
+        else "microarray_normalized"
+    )
     accessions = sample_fields.get("Sample_geo_accession", [])
     titles = sample_fields.get("Sample_title", [])
     organisms = sample_fields.get("Sample_organism_ch1", [])
@@ -619,7 +627,7 @@ def _parse_geo_series_matrix(path: Path) -> tuple[list[dict[str, Any]], list[str
             "sample_id": sid,
             "patient_id": "",
             "submitter_id": titles[idx] if idx < len(titles) else sid,
-            "data_type": "microarray_normalized",
+            "data_type": inferred_data_type,
             "organism": organisms[idx] if idx < len(organisms) else "",
             "tissue_type": sources[idx] if idx < len(sources) else "",
             "source_note": f"{path.name}:SampleCol{idx + 1}",
@@ -1835,7 +1843,8 @@ def _read_metadata_table(path: Path) -> pd.DataFrame:
         )
     sep = "\t" if path.suffix.lower() in {".tsv", ".tab"} else ","
     try:
-        df = pd.read_csv(path, sep=sep, encoding="utf-8-sig")
+        # 强制按字符串读取，防止纯数字样本/患者编号（如 "01" 与 "1"）被吞掉前导零误合并
+        df = pd.read_csv(path, sep=sep, dtype=str, encoding="utf-8-sig")
     except Exception as exc:
         raise CohortError(
             exit_code=EXIT_DATA,
@@ -2073,16 +2082,28 @@ def _load_bulk_matrix(
 
 def _check_matrix_is_raw_counts(mat: pd.DataFrame) -> tuple[bool, dict[str, Any]]:
     arr = mat.to_numpy(dtype=float, copy=False)
+    n_nan = int(np.isnan(arr).sum())
+    n_inf = int(np.isinf(arr).sum())
+    has_non_finite = (n_nan + n_inf) > 0
     finite = arr[np.isfinite(arr)]
     if finite.size == 0:
-        return False, {"reason_tag": "no_finite_values", "n_finite": 0}
+        return False, {
+            "reason_tag": "no_finite_values",
+            "n_finite": 0,
+            "n_nan": n_nan,
+            "n_inf": n_inf,
+            "has_non_finite": has_non_finite,
+        }
     min_val = float(np.min(finite))
     max_val = float(np.max(finite))
     frac_non_integer = float(np.mean(np.abs(finite - np.rint(finite)) > 1e-6))
     has_negative = min_val < -1e-9
-    is_counts = (not has_negative) and (frac_non_integer == 0.0)
+    is_counts = (not has_non_finite) and (not has_negative) and (frac_non_integer == 0.0)
     return is_counts, {
         "n_finite": int(finite.size),
+        "n_nan": n_nan,
+        "n_inf": n_inf,
+        "has_non_finite": has_non_finite,
         "min_value": round(min_val, 4),
         "max_value": round(max_val, 4),
         "non_integer_fraction": round(frac_non_integer, 6),
@@ -2225,10 +2246,10 @@ def _qc_scrna(
 
 
 def _parse_binary_01_series(series: pd.Series, col_name: str) -> pd.Series:
-    """严格校验二分类/生存事件编码为 {0, 1}，拦截 {1, 2} 等异常编码。"""
+    """严格校验二分类/生存事件编码为 {0, 1}，拦截 {1, 2} 等异常编码且不回显原始文本。"""
     non_null = series.dropna()
     valid_vals: list[int] = []
-    invalid_examples: set[str] = set()
+    invalid_count = 0
     for raw in non_null:
         s = str(raw).strip()
         if s == "":
@@ -2238,23 +2259,87 @@ def _parse_binary_01_series(series: pd.Series, col_name: str) -> pd.Series:
         elif s in {"1", "1.0"}:
             valid_vals.append(1)
         else:
-            invalid_examples.add(s)
+            invalid_count += 1
 
-    if invalid_examples:
-        shown = sorted(invalid_examples)[:5]
+    if invalid_count > 0:
         raise CohortError(
             exit_code=EXIT_DATA,
             error_code="INVALID_EVENT_CODING",
             reason=(
-                f"结局列 `{col_name}` 存在非标准的 0/1 编码值（检测到：{', '.join(shown)}），"
-                "常见隐患是把 1/2 编码直接当成 0/1 送入统计模型，会导致方向或删失解释完全错误。"
+                f"结局列 `{col_name}` 中检测到 {invalid_count} 条非标准的 0/1 编码记录，"
+                "常见隐患是把 1/2 编码或非标准化备注文本直接当成 0/1 送入统计模型，会导致方向或删失解释完全错误。"
             ),
             suggestion=(
-                f"请先核对原论文或数据字典，将 `{col_name}` 统一转换为标准二元编码（0=未发生/删失，1=已发生事件）后重新体检。"
+                f"请先在本地核对原论文或数据字典，将 `{col_name}` 统一转换为标准二元编码（0=未发生/删失，1=已发生事件）后重新体检。"
             ),
-            details={"column": col_name, "invalid_values": shown},
+            details={"column": col_name, "invalid_count": invalid_count},
         )
     return pd.Series(valid_vals, dtype=int)
+
+
+def _collapse_patient_outcomes(
+    df: pd.DataFrame,
+    patient_col: str | None,
+    *,
+    time_vals: pd.Series | None = None,
+    event_vals: pd.Series | None = None,
+    cont_vals: pd.Series | None = None,
+) -> tuple[pd.DataFrame, int]:
+    """按去重独立患者折叠结局记录：同患者值一致折叠为 1 例，值冲突直接返回 20 拦截（不泄患者原值）。"""
+    work = pd.DataFrame(index=df.index)
+    if time_vals is not None:
+        work["_time"] = time_vals
+    if event_vals is not None:
+        work["_event"] = event_vals
+    if cont_vals is not None:
+        work["_value"] = cont_vals
+
+    if not patient_col or patient_col not in df.columns:
+        return work.reset_index(drop=True), 0
+
+    pids = df[patient_col].where(df[patient_col].notna(), "").astype(str).str.strip()
+    valid_pid_mask = pids != ""
+    work = work.loc[valid_pid_mask].copy()
+    work["_pid"] = pids.loc[valid_pid_mask]
+
+    n_conflicts = 0
+    dedup_rows: list[dict[str, Any]] = []
+    for _, grp in work.groupby("_pid", sort=False):
+        conflict = False
+        row_out: dict[str, Any] = {}
+        if "_time" in grp.columns:
+            t_arr = grp["_time"].to_numpy(dtype=float)
+            if not np.allclose(t_arr, t_arr[0], rtol=0.0, atol=1e-9):
+                conflict = True
+            row_out["_time"] = float(t_arr[0])
+        if "_event" in grp.columns:
+            e_arr = grp["_event"].to_numpy(dtype=int)
+            if not np.all(e_arr == e_arr[0]):
+                conflict = True
+            row_out["_event"] = int(e_arr[0])
+        if "_value" in grp.columns:
+            v_arr = grp["_value"].to_numpy(dtype=float)
+            if not np.allclose(v_arr, v_arr[0], rtol=0.0, atol=1e-9):
+                conflict = True
+            row_out["_value"] = float(v_arr[0])
+        if conflict:
+            n_conflicts += 1
+        else:
+            dedup_rows.append(row_out)
+
+    if n_conflicts > 0:
+        raise CohortError(
+            exit_code=EXIT_DATA,
+            error_code="CONFLICTING_PATIENT_OUTCOME",
+            reason=(
+                f"临床结局体检检测到 {n_conflicts} 位患者的多条记录之间存在结局数值冲突，"
+                "无法自动合并为唯一患者级临床结局。"
+            ),
+            suggestion="请先在本地核对原表或使用 `cohort.py template` 人工确认冲突患者的唯一结局值后再重新体检。",
+            details={"conflict_patient_count": n_conflicts},
+        )
+    dropped_dup_rows = int(len(work) - len(dedup_rows))
+    return pd.DataFrame(dedup_rows), dropped_dup_rows
 
 
 def _qc_clinical_outcome(
@@ -2287,11 +2372,11 @@ def _qc_clinical_outcome(
         )
 
     warnings: list[str] = []
-    n_patients = (
-        int(meta_df[patient_col].dropna().astype(str).nunique())
-        if patient_col and patient_col in meta_df.columns
-        else int(len(meta_df))
-    )
+    if patient_col and patient_col in meta_df.columns:
+        non_empty_pids = meta_df[patient_col].dropna().astype(str).str.strip()
+        n_patients = int(non_empty_pids[non_empty_pids != ""].nunique())
+    else:
+        n_patients = int(len(meta_df))
 
     covariates_summary: dict[str, Any] = {}
     if args.covariates:
@@ -2349,18 +2434,31 @@ def _qc_clinical_outcome(
             meta_df[event_col].astype(str).str.strip() != ""
         )
         complete_mask = raw_time.notna() & event_non_empty
-        n_complete = int(complete_mask.sum())
+        complete_sub = meta_df.loc[complete_mask]
+        complete_events_raw = _parse_binary_01_series(complete_sub[event_col], event_col)
+        complete_events_indexed = pd.Series(complete_events_raw.values, index=complete_sub.index, dtype=int)
+
+        dedup_df, n_dup_collapsed = _collapse_patient_outcomes(
+            complete_sub,
+            patient_col,
+            time_vals=raw_time.loc[complete_mask],
+            event_vals=complete_events_indexed,
+        )
+        if n_dup_collapsed > 0:
+            warnings.append(
+                f"检测到同患者重复记录，已按独立患者折叠 {n_dup_collapsed} 条重复行后再计算事件数与 EPV。"
+            )
+        n_complete = int(len(dedup_df))
         if n_complete < 2:
             raise CohortError(
                 exit_code=EXIT_DATA,
                 error_code="INSUFFICIENT_SURVIVAL_RECORDS",
-                reason=f"同时具备有效随访时间与事件编码的完整病例仅 {n_complete} 例，不足以开展生存分析。",
+                reason=f"同时具备有效随访时间与事件编码的完整独立患者仅 {n_complete} 例，不足以开展生存分析。",
                 suggestion="请检查随访时间列与事件列的缺失情况，补齐临床信息后再试。",
             )
 
-        complete_events = _parse_binary_01_series(meta_df.loc[complete_mask, event_col], event_col)
-        n_events = int(complete_events.sum())
-        n_censored = int((complete_events == 0).sum())
+        n_events = int(dedup_df["_event"].sum())
+        n_censored = int((dedup_df["_event"] == 0).sum())
         if n_events == 0:
             raise CohortError(
                 exit_code=EXIT_DATA,
@@ -2412,9 +2510,22 @@ def _qc_clinical_outcome(
                 reason="二分类（`binary`）结局体检需要指定结局列（`--event-col`）。",
                 suggestion="请通过 `--event-col` 指定编码为 0/1 的二分类临床结局列。",
             )
-        events = _parse_binary_01_series(meta_df[event_col], event_col)
-        n_pos = int((events == 1).sum())
-        n_neg = int((events == 0).sum())
+        _parse_binary_01_series(meta_df[event_col], event_col)
+        event_non_empty = meta_df[event_col].notna() & (
+            meta_df[event_col].astype(str).str.strip() != ""
+        )
+        bin_sub = meta_df.loc[event_non_empty]
+        bin_events_raw = _parse_binary_01_series(bin_sub[event_col], event_col)
+        bin_events_indexed = pd.Series(bin_events_raw.values, index=bin_sub.index, dtype=int)
+        dedup_bin, n_dup_collapsed = _collapse_patient_outcomes(
+            bin_sub, patient_col, event_vals=bin_events_indexed
+        )
+        if n_dup_collapsed > 0:
+            warnings.append(
+                f"检测到同患者重复记录，已按独立患者折叠 {n_dup_collapsed} 条重复行后再计算正负例与 EPV。"
+            )
+        n_pos = int((dedup_bin["_event"] == 1).sum())
+        n_neg = int((dedup_bin["_event"] == 0).sum())
         if n_pos == 0 or n_neg == 0:
             raise CohortError(
                 exit_code=EXIT_DATA,
@@ -2428,7 +2539,7 @@ def _qc_clinical_outcome(
             "endpoint_type": "binary",
             "event_col": event_col,
             "unique_patients": n_patients,
-            "complete_records": int(len(events)),
+            "complete_records": int(len(dedup_bin)),
             "n_positive": n_pos,
             "n_negative": n_neg,
             "minority_class_count": minority,
@@ -2446,12 +2557,21 @@ def _qc_clinical_outcome(
             reason="连续临床指标（`continuous`）体检需要指定数值列（`--value-col`）。",
             suggestion="请通过 `--value-col` 指定连续临床严重度指标所在列名。",
         )
-    vals = pd.to_numeric(meta_df[val_col], errors="coerce").dropna()
+    raw_cont = pd.to_numeric(meta_df[val_col], errors="coerce")
+    cont_mask = raw_cont.notna()
+    dedup_cont, n_dup_collapsed = _collapse_patient_outcomes(
+        meta_df.loc[cont_mask], patient_col, cont_vals=raw_cont.loc[cont_mask]
+    )
+    if n_dup_collapsed > 0:
+        warnings.append(
+            f"检测到同患者重复记录，已按独立患者折叠 {n_dup_collapsed} 条重复行后再统计连续临床指标。"
+        )
+    vals = dedup_cont["_value"] if not dedup_cont.empty else pd.Series(dtype=float)
     if len(vals) < 3 or float(vals.std(ddof=0)) <= 1e-12:
         raise CohortError(
             exit_code=EXIT_DATA,
             error_code="INVALID_CONTINUOUS_OUTCOME",
-            reason=f"连续指标列 `{val_col}` 有效数值不足 3 例或数值完全相同（无变异），无法开展相关与回归分析。",
+            reason=f"连续指标列 `{val_col}` 有效独立患者不足 3 例或数值完全相同（无变异），无法开展相关与回归分析。",
             suggestion="请检查该列是否存在大量缺失、非数字文本或筛选过窄导致数值恒定。",
         )
     return {
@@ -2510,6 +2630,21 @@ def cmd_qc(args: argparse.Namespace) -> int:
             )
 
         if purpose == "bulk_de" and not is_raw_counts:
+            if num_stats.get("has_non_finite"):
+                raise CohortError(
+                    exit_code=EXIT_DATA,
+                    error_code="NON_FINITE_MATRIX_FOR_BULK_DE",
+                    reason=(
+                        f"检测到当前表达矩阵包含缺失值（NaN={num_stats.get('n_nan', 0)}）"
+                        f"或无穷值（inf={num_stats.get('n_inf', 0)}），"
+                        "不满足原始整数计数差异表达模型（如 PyDESeq2）的完整性前提。"
+                    ),
+                    suggestion=(
+                        "请先核查表达矩阵中缺失值或无穷值的来源并修正为完整非负整数 counts；"
+                        "若该矩阵仅用于特征评分，可改用 `--purpose bulk_score`。"
+                    ),
+                    details=num_stats,
+                )
             raise CohortError(
                 exit_code=EXIT_DATA,
                 error_code="NON_INTEGER_MATRIX_FOR_BULK_DE",

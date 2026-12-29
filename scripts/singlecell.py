@@ -1601,11 +1601,37 @@ def _run_pseudobulk_de(
     n_ctrl = int(pb_meta.loc[pb_meta[group_col] == ctrl, "patient_id"].nunique())
     n_case = int(pb_meta.loc[pb_meta[group_col] == case, "patient_id"].nunique())
     n_unique_patients = int(pb_meta["patient_id"].nunique())
-    n_paired_patients = int((pb_meta.groupby("patient_id")[group_col].nunique() >= 2).sum())
+    paired_patient_ids = sorted(
+        str(pid)
+        for pid, grp_cnt in pb_meta.groupby("patient_id")[group_col].nunique().items()
+        if int(grp_cnt) >= 2
+    )
+    n_paired_patients = len(paired_patient_ids)
+
+    # R05：若同时存在 >=3 对跨组配对患者与单侧非配对患者（部分重叠），仅保留成对子集走配对设计，严禁混入非独立观测
+    if n_paired_patients >= 3 and n_unique_patients > n_paired_patients:
+        n_unpaired_dropped = n_unique_patients - n_paired_patients
+        pb_meta = pb_meta.loc[pb_meta["patient_id"].isin(paired_patient_ids)].copy()
+        pb_counts = pb_counts.loc[pb_meta.index].copy()
+        n_ctrl = int(pb_meta.loc[pb_meta[group_col] == ctrl, "patient_id"].nunique())
+        n_case = int(pb_meta.loc[pb_meta[group_col] == case, "patient_id"].nunique())
+        n_unique_patients = int(pb_meta["patient_id"].nunique())
+        warnings_list.append(
+            f"部分配对子集筛选提醒：检测到 {n_paired_patients} 例跨组配对患者与 {n_unpaired_dropped} 例单侧非配对患者并存，"
+            "为避免违背样本独立性假设，已自动仅保留成对患者子集运行配对差异分析（~ _bds_pair + _bds_group）。"
+        )
+
     batch_confounded = _is_batch_completely_confounded(pb_meta, group_col, batch_col)
 
     # 判断是否需要自动降级为 exploratory_only
     degrade_reasons: list[str] = []
+    if 0 < n_paired_patients < 3:
+        overlap_msg = (
+            f"目标亚群 `{target_celltype}` 中存在 {n_paired_patients} 例跨组重复患者，配对数不足 3 对，"
+            "既不能按独立样本检验也不满足配对 PyDESeq2 最少 3 对前提"
+        )
+        degrade_reasons.append(overlap_msg)
+        warnings_list.append(f"跨组重复患者降级提醒：{overlap_msg}，已自动降级为 exploratory_only 且不输出正式 P 值。")
     if n_ctrl < 3 or n_case < 3:
         degrade_reasons.append(
             f"目标亚群 `{target_celltype}` 内达标独立患者数不足（{ctrl} 组 {n_ctrl} 例，{case} 组 {n_case} 例，均需 >= 3 例）"
@@ -1682,8 +1708,8 @@ def _run_pseudobulk_de(
     effective_pair_col: str | None = None
     if pair_col and pair_col in pb_meta.columns:
         effective_pair_col = pair_col
-    elif n_paired_patients >= 2:
-        # 同一患者同时存在 control 与 case 样本（如癌/癌旁配对）时自动以 patient_id 作为配对因子
+    elif n_paired_patients >= 3:
+        # 同一患者同时存在 control 与 case 样本（>=3 对）时自动以 patient_id 作为配对因子
         effective_pair_col = "patient_id"
 
     if effective_pair_col is not None:
@@ -1982,15 +2008,15 @@ def _plot_cross_patient_signature(
     figures_dir: Path,
 ) -> dict[str, str]:
     apply_academic_style(font_size=10.0)
-    top_df = sig_df.loc[sig_df["selected"]].head(15).iloc[::-1]
-    if top_df.empty:
-        top_df = sig_df.head(10).iloc[::-1]
+    passed_df = sig_df.loc[sig_df["selected"]]
+    none_passed = passed_df.empty
+    top_df = sig_df.head(10).iloc[::-1] if none_passed else passed_df.head(15).iloc[::-1]
 
-    fig, ax = plt.subplots(figsize=(6.8, max(4.0, 0.36 * len(top_df) + 1.8)))
+    fig, ax = plt.subplots(figsize=(7.2, max(4.0, 0.36 * len(top_df) + 1.8)))
     bars = ax.barh(
         top_df["gene"].astype(str),
         top_df["median_patient_lfc"].astype(float),
-        color=ACADEMIC_PALETTE[0],
+        color="#95A5A6" if none_passed else ACADEMIC_PALETTE[0],
         alpha=0.88,
     )
     for bar, frac in zip(bars, top_df["patient_up_fraction"].astype(float), strict=True):
@@ -2003,17 +2029,24 @@ def _plot_cross_patient_signature(
             color="#2C3E50",
         )
     ax.set_xlabel("Median Within-Patient log2FC (Target vs Other)")
-    ax.set_ylabel("Consistent Signature Genes")
-    ax.set_title(
-        f"Cross-Patient Consistent Signature ({target_celltype}, >= {min_patient_fraction * 100:.0f}% pts)"
-    )
+    ax.set_ylabel("Candidate Genes" if none_passed else "Consistent Signature Genes")
+    if none_passed:
+        plot_title = (
+            f"No Gene Passed Cross-Patient Consistency "
+            f"({target_celltype}, >= {min_patient_fraction * 100:.0f}% pts) — Exploratory Candidates Only"
+        )
+        meta_title = f"No Gene Passed Cross-Patient Consistency ({target_celltype}, Exploratory Only)"
+    else:
+        plot_title = f"Cross-Patient Consistent Signature ({target_celltype}, >= {min_patient_fraction * 100:.0f}% pts)"
+        meta_title = f"Cross-Patient Consistent Signature ({target_celltype})"
+    ax.set_title(plot_title)
     fig.tight_layout()
 
     saved = save_figure(fig, figures_dir, "signature_consistency", formats=("png", "svg"), dpi=300)
     plt.close(fig)
     return {
         "id": "signature_consistency",
-        "title": f"Cross-Patient Consistent Signature ({target_celltype})",
+        "title": meta_title,
         "png": f"figures/{Path(saved['png']).name}",
         "svg": f"figures/{Path(saved['svg']).name}",
         "source_table": "tables/signature_genes.csv",
