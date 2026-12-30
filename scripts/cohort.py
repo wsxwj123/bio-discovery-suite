@@ -1226,12 +1226,19 @@ def cmd_screen(args: argparse.Namespace) -> int:
     cohort_results: list[dict[str, Any]] = []
     all_ambiguities: list[dict[str, Any]] = []
     global_unique_patients: set[str] = set()
+    has_any_scrna_cohort = False
 
-    cell_sorting_audit, sorting_warnings = _evaluate_cell_sorting_audit(
+    cell_sorting_audit, raw_sorting_warnings = _evaluate_cell_sorting_audit(
         getattr(args, "cell_sorting", "unknown"),
         getattr(args, "sequencing_material", "unknown"),
         getattr(args, "sorting_evidence", ""),
         getattr(args, "target_compartment", "any"),
+    )
+    explicit_sorting_args = (
+        cell_sorting_audit["cell_sorting"] != "unknown"
+        or cell_sorting_audit["sequencing_material"] != "unknown"
+        or bool(cell_sorting_audit["sorting_evidence"])
+        or cell_sorting_audit["target_compartment"] != "any"
     )
 
     for cohort_id, recs in grouped.items():
@@ -1259,6 +1266,8 @@ def cmd_screen(args: argparse.Namespace) -> int:
             any(k in _clean_str(r.get("data_type")).lower() for k in ("scrna", "single_cell", "10x", "h5ad"))
             for r in recs
         )
+        if is_scrna_cohort:
+            has_any_scrna_cohort = True
 
         has_any_outcome = False
         cohort_ambiguities: list[dict[str, Any]] = []
@@ -1419,6 +1428,9 @@ def cmd_screen(args: argparse.Namespace) -> int:
 
     cross_cohort_duplicates = sorted(
         pid for pid, cset in patient_to_cohorts.items() if len(cset) > 1
+    )
+    sorting_warnings = (
+        raw_sorting_warnings if (has_any_scrna_cohort or explicit_sorting_args) else []
     )
 
     screening_result = {

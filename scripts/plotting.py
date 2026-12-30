@@ -25,7 +25,7 @@ import stat
 import sys
 import urllib.parse
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pandas as pd
@@ -390,6 +390,57 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _normalize_rel_posix_ref(raw_ref: str) -> str:
+    """将跨平台相对路径中的反斜杠统一转为 POSIX '/' 并用 PurePosixPath 规范化。"""
+    cleaned = str(raw_ref or "").strip().replace("\\", "/")
+    if not cleaned:
+        return ""
+    norm = PurePosixPath(cleaned).as_posix()
+    return "" if norm == "." else norm
+
+
+def _compute_path_content_sha256(path: Path) -> str:
+    """计算单文件或目录（如 10x / GDC 目录）的确定性内容 SHA-256，与 singlecell/validation 字节级一致且拒绝 symlink。"""
+    _check_no_symlink_components(
+        path, f"输入路径（{path.name}）", must_exist=True, error_code="ASSET_SYMLINK_FORBIDDEN"
+    )
+    st = os.lstat(path)
+    if stat.S_ISREG(st.st_mode):
+        return _sha256_file(path)
+    if stat.S_ISDIR(st.st_mode):
+        h = hashlib.sha256()
+        all_entries = sorted(
+            (p for p in path.rglob("*") if not p.name.startswith(".")),
+            key=lambda p: p.relative_to(path).as_posix(),
+        )
+        for entry in all_entries:
+            entry_st = os.lstat(entry)
+            if stat.S_ISLNK(entry_st.st_mode):
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="ASSET_SYMLINK_FORBIDDEN",
+                    reason=f"安全门禁拦截了输入目录 `{path.name}` 内的符号链接子项 `{entry.name}`。",
+                    suggestion="请移除输入目录中的符号链接文件或子目录，使用真实常规文件后重试。",
+                    details={"dir": path.name, "symlink_entry": entry.name},
+                )
+        files = [p for p in all_entries if stat.S_ISREG(os.lstat(p).st_mode)]
+        for fp in files:
+            h.update(fp.relative_to(path).as_posix().encode("utf-8"))
+            h.update(b"\x00")
+            with fp.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+            h.update(b"\x00")
+        return h.hexdigest()
+    raise PlottingError(
+        exit_code=EXIT_DATA,
+        error_code="INPUT_HASH_MISMATCH",
+        reason=f"防篡改重核失败：输入路径 `{path.name}` 既非常规文件也非目录。",
+        suggestion="请确认 `run_meta.json` 中记录的输入路径指向真实常规文件或数据目录。",
+        details={"filename": path.name},
+    )
+
+
 # ---------------------------------------------------------------------------
 # 资产安全门禁：越界检查 + 逐级 lstat 拒绝 symlink + 强证据链校验
 # ---------------------------------------------------------------------------
@@ -479,17 +530,23 @@ def _validate_asset_file(
             suggestion="请检查上游 `run_meta.json` 中的 `tables` 与 `figures` 路径字段是否完整。",
         )
 
-    ref_path = Path(raw_ref)
+    norm_ref_str = raw_ref.strip().replace("\\", "/")
+    ref_path = Path(norm_ref_str)
+    if not ref_path.is_absolute():
+        rel_posix = _normalize_rel_posix_ref(norm_ref_str)
+        ref_path = Path(rel_posix) if rel_posix else Path(norm_ref_str)
     run_dir_real = Path(os.path.realpath(run_dir))
 
     # 计算不展开目标 symlink 的规范化词法路径，既兼容 macOS /var -> /private/var，又保留资产段内的 symlink
     if ref_path.is_absolute():
-        lexical_candidate = Path(os.path.normpath(str(ref_path)))
+        lexical_candidate = _normalize_darwin_system_alias(Path(os.path.normpath(str(ref_path))))
         # 如果绝对路径前缀落在某个允许根目录的原始形式下，也兼容其 realpath 形式
         matched_root: Path | None = None
         for root_orig in allowed_roots:
             root_real = Path(os.path.realpath(root_orig))
-            root_lex = Path(os.path.normpath(os.path.abspath(str(root_orig))))
+            root_lex = _normalize_darwin_system_alias(
+                Path(os.path.normpath(os.path.abspath(str(root_orig))))
+            )
             if lexical_candidate.is_relative_to(root_real):
                 matched_root = root_real
                 break
@@ -1033,98 +1090,193 @@ def _validate_redteam_review(
     return rt
 
 
-def _validate_formal_runs_and_figure_audits(validated_runs: list[dict[str, Any]]) -> None:
-    """formal 模式门禁 3：全文件输入 SHA-256 重核、图表 SHA-256 重核与保真度 audit 6 项硬校验。"""
+def _validate_formal_input_path_in_bounds(
+    raw_ref: str,
+    run_dir: Path,
+    allowed_roots: list[Path],
+    *,
+    run_id: str,
+    role: str,
+) -> Path:
+    """校验 formal 模式下 input_files[*].path 位于 allowed_roots 子树内、逐级无 symlink 且存在（文件或目录）。"""
+    norm_ref_str = raw_ref.strip().replace("\\", "/")
+    ref_path = Path(norm_ref_str)
+    if not ref_path.is_absolute():
+        rel_posix = _normalize_rel_posix_ref(norm_ref_str)
+        ref_path = Path(rel_posix) if rel_posix else Path(norm_ref_str)
+    safe_filename = ref_path.name or norm_ref_str
+    run_dir_real = Path(os.path.realpath(run_dir))
+
+    if ref_path.is_absolute():
+        lexical_candidate = _normalize_darwin_system_alias(Path(os.path.normpath(str(ref_path))))
+        matched_root: Path | None = None
+        for root_orig in allowed_roots:
+            root_real = Path(os.path.realpath(root_orig))
+            root_lex = _normalize_darwin_system_alias(
+                Path(os.path.normpath(os.path.abspath(str(root_orig))))
+            )
+            if lexical_candidate.is_relative_to(root_real):
+                matched_root = root_real
+                break
+            if lexical_candidate.is_relative_to(root_lex):
+                rel = lexical_candidate.relative_to(root_lex)
+                lexical_candidate = root_real / rel
+                matched_root = root_real
+                break
+    else:
+        lexical_candidate = Path(os.path.normpath(str(run_dir_real / ref_path)))
+        matched_root = None
+        for root_orig in allowed_roots:
+            root_real = Path(os.path.realpath(root_orig))
+            if lexical_candidate.is_relative_to(root_real):
+                matched_root = root_real
+                break
+
+    if matched_root is None:
+        raise PlottingError(
+            exit_code=EXIT_DATA,
+            error_code="ASSET_PATH_OUT_OF_BOUNDS",
+            reason=(
+                f"安全门禁拦截了越界上游输入路径（运行 `{run_id}`，角色 `{role}`，文件名 `{safe_filename}`）："
+                "目标不在允许的资产根目录内，严禁跨目录探测或读取外部文件。"
+            ),
+            suggestion="请确保上游输入文件位于运行目录内，或通过 `--allowed-asset-root` 显式授权其所在目录后重试。",
+            details={"run_id": run_id, "role": role, "filename": safe_filename},
+        )
+
+    rel_parts = lexical_candidate.relative_to(matched_root).parts
+    cur = matched_root
+    for part in rel_parts:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError as exc:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="INPUT_HASH_MISMATCH",
+                reason=(
+                    f"防篡改重核失败：上游运行 `{run_id}` 记录的输入文件/目录 `{safe_filename}` "
+                    "不存在或已被移走。"
+                ),
+                suggestion="请恢复原始输入文件或重新运行上游计算脚本以重建一致的证据链。",
+                details={"run_id": run_id, "role": role, "filename": safe_filename},
+            ) from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="ASSET_SYMLINK_FORBIDDEN",
+                reason=(
+                    f"安全门禁拦截了上游输入路径中的符号链接（运行 `{run_id}`，段 `{cur.name}`），"
+                    "禁止纳入防篡改重核。"
+                ),
+                suggestion="请改用真实常规文件或目录替换符号链接后重新运行。",
+                details={"run_id": run_id, "role": role, "symlink_segment": cur.name},
+            )
+
+    final_real = Path(os.path.realpath(lexical_candidate))
+    if not final_real.is_relative_to(matched_root):
+        raise PlottingError(
+            exit_code=EXIT_DATA,
+            error_code="ASSET_PATH_OUT_OF_BOUNDS",
+            reason=(
+                f"安全门禁拦截了真实路径越界的上游输入（运行 `{run_id}`，文件名 `{safe_filename}`）。"
+            ),
+            suggestion="请确保所有上游输入真实存放在允许的目录子树内。",
+            details={"run_id": run_id, "role": role, "filename": safe_filename},
+        )
+    return lexical_candidate
+
+
+def _validate_formal_runs_and_figure_audits(
+    validated_runs: list[dict[str, Any]],
+    allowed_roots: list[Path],
+) -> None:
+    """formal 模式门禁 3：全文件/目录输入 SHA-256 强制重核、图表 SHA-256 强制重核与保真度 audit 6 项硬校验。"""
     for run in validated_runs:
         run_id = str(run["run_id"])
         run_dir = run["meta_path"].parent
         meta = run["meta"]
 
-        # 1) 重算上游 input_files[*] 完整文件 SHA-256（绝不截断前 2 MB）
+        # 1) 强制校验 input_files 非空且逐项重算文件或目录完整 SHA-256（禁止缺字段绕过，且受 allowed_roots 约束）
         raw_inputs = meta.get("input_files")
-        if isinstance(raw_inputs, list):
-            for idx, entry in enumerate(raw_inputs, 1):
-                if not isinstance(entry, dict):
-                    continue
-                rec_sha_raw = entry.get("sha256")
-                raw_path = entry.get("path")
-                if rec_sha_raw is None and raw_path is None:
-                    continue
-                rec_sha = str(rec_sha_raw or "").strip().lower()
-                if not SHA256_HEX_RE.fullmatch(rec_sha):
-                    raise PlottingError(
-                        exit_code=EXIT_DATA,
-                        error_code="INPUT_HASH_MISMATCH",
-                        reason=f"上游运行 `{run_id}` 的第 {idx} 项输入文件记录的 SHA-256 格式非法（须为 64 位小写十六进制）。",
-                        suggestion="请重新运行上游计算脚本生成完整的全文件 SHA-256 记录后再签发正式报告。",
-                        details={"run_id": run_id, "input_index": idx},
-                    )
-                if not raw_path or not isinstance(raw_path, str):
-                    raise PlottingError(
-                        exit_code=EXIT_DATA,
-                        error_code="INPUT_HASH_MISMATCH",
-                        reason=f"上游运行 `{run_id}` 的第 {idx} 项输入文件缺少路径，无法执行防篡改重算。",
-                        suggestion="请保留上游输入文件并在 `run_meta.json` 中记录完整可读路径。",
-                        details={"run_id": run_id, "input_index": idx},
-                    )
-                p = Path(raw_path)
-                if not p.is_absolute():
-                    p = run_dir / p
-                _check_no_symlink_components(
-                    p,
-                    f"上游输入文件（{run_id}#{idx}）",
-                    must_exist=False,
-                    error_code="ASSET_SYMLINK_FORBIDDEN",
-                )
-                if not p.is_file():
-                    raise PlottingError(
-                        exit_code=EXIT_DATA,
-                        error_code="INPUT_HASH_MISMATCH",
-                        reason=f"防篡改重核失败：上游运行 `{run_id}` 记录的输入文件 `{p.name}` 不存在或已被移走。",
-                        suggestion="请恢复原始输入文件或重新运行上游计算脚本以重建一致的证据链。",
-                        details={"run_id": run_id, "path": str(p)},
-                    )
-                actual_sha = _sha256_file(p).lower()
-                if actual_sha != rec_sha:
-                    raise PlottingError(
-                        exit_code=EXIT_DATA,
-                        error_code="INPUT_HASH_MISMATCH",
-                        reason=(
-                            f"防篡改重核拦截：上游运行 `{run_id}` 的输入文件 `{p.name}` 全文件 SHA-256 "
-                            "与 `run_meta.json` 原始记录不一致，输入数据在计算完成后被修改过。"
-                        ),
-                        suggestion="严禁在事后改动上游输入数据；请使用未篡改的原始输入重新运行上游分析后再签发正式报告。",
-                        details={
-                            "run_id": run_id,
-                            "filename": p.name,
-                            "recorded_sha256": rec_sha,
-                            "actual_sha256": actual_sha,
-                        },
-                    )
+        if not isinstance(raw_inputs, list) or len(raw_inputs) == 0:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="INPUT_HASH_MISMATCH",
+                reason=(
+                    f"正式模式防篡改拦截：上游运行 `{run_id}` 的 `run_meta.json` 缺少非空 `input_files` 清单，"
+                    "无法验证输入数据是否被事后篡改。"
+                ),
+                suggestion="请由 v0.2.0 及以上的上游计算脚本生成含完整 `input_files` 与 64 位 SHA-256 的 `run_meta.json`。",
+                details={"run_id": run_id},
+            )
 
-        # 2) 重核每张核心图的 SHA-256 与保真度 audit 字典
+        for idx, entry in enumerate(raw_inputs, 1):
+            if not isinstance(entry, dict):
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="INPUT_HASH_MISMATCH",
+                    reason=f"上游运行 `{run_id}` 的第 {idx} 项 `input_files` 条目格式非法（须为字典对象）。",
+                    suggestion="请重新运行上游计算脚本生成规范的 `input_files` 记录。",
+                    details={"run_id": run_id, "input_index": idx},
+                )
+            role = str(entry.get("role") or f"input_{idx:02d}").strip()
+            rec_sha_raw = entry.get("sha256")
+            raw_path = entry.get("path")
+            rec_sha = str(rec_sha_raw or "").strip().lower()
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="INPUT_HASH_MISMATCH",
+                    reason=f"上游运行 `{run_id}` 的第 {idx} 项输入（角色 `{role}`）缺少有效路径，无法执行防篡改重算。",
+                    suggestion="请在 `run_meta.json` 中完整记录输入文件或目录路径后再签发正式报告。",
+                    details={"run_id": run_id, "role": role, "input_index": idx},
+                )
+            if not SHA256_HEX_RE.fullmatch(rec_sha):
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="INPUT_HASH_MISMATCH",
+                    reason=(
+                        f"上游运行 `{run_id}` 的第 {idx} 项输入（角色 `{role}`）缺少合法的 64 位小写十六进制 SHA-256，"
+                        "正式模式禁止跳过输入完整性重核。"
+                    ),
+                    suggestion="请重新运行上游计算脚本生成完整的全文件/目录 SHA-256 记录后再签发正式报告。",
+                    details={"run_id": run_id, "role": role, "input_index": idx},
+                )
+
+            p = _validate_formal_input_path_in_bounds(
+                raw_path, run_dir, allowed_roots, run_id=run_id, role=role
+            )
+            actual_sha = _compute_path_content_sha256(p).lower()
+            if actual_sha != rec_sha:
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="INPUT_HASH_MISMATCH",
+                    reason=(
+                        f"防篡改重核拦截：上游运行 `{run_id}` 的输入 `{p.name}`（角色 `{role}`）内容 SHA-256 "
+                        "与 `run_meta.json` 原始记录不一致，输入数据在计算完成后被修改过。"
+                    ),
+                    suggestion="严禁在事后改动上游输入数据；请使用未篡改的原始输入重新运行上游分析后再签发正式报告。",
+                    details={"run_id": run_id, "role": role, "filename": p.name},
+                )
+
+        # 2) 强制重核每张核心图的 PNG 与矢量图 SHA-256（缺字段即拦截）及保真度 audit 字典
         for fig in run["figures"]:
             fig_id = str(fig["id"])
 
             rec_png = fig.get("recorded_png_sha256")
-            if rec_png is not None and str(rec_png).strip() != "":
-                rec_png_s = str(rec_png).strip().lower()
-                if not SHA256_HEX_RE.fullmatch(rec_png_s) or rec_png_s != fig["png_sha256"].lower():
-                    raise PlottingError(
-                        exit_code=EXIT_DATA,
-                        error_code="FIGURE_HASH_MISMATCH",
-                        reason=(
-                            f"防篡改重核拦截：核心图 `{fig_id}`（运行 `{run_id}`）的 PNG 位图文件 SHA-256 "
-                            "与 `run_meta.json` 记录不一致，图片疑似被事后替换或修改。"
-                        ),
-                        suggestion="禁止手工替换成品图；请由上游计算脚本重新生成图表与 `run_meta.json` 后再签发正式报告。",
-                        details={
-                            "run_id": run_id,
-                            "figure_id": fig_id,
-                            "recorded_png_sha256": rec_png_s,
-                            "actual_png_sha256": fig["png_sha256"].lower(),
-                        },
-                    )
+            rec_png_s = str(rec_png or "").strip().lower()
+            if not SHA256_HEX_RE.fullmatch(rec_png_s) or rec_png_s != fig["png_sha256"].lower():
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="FIGURE_HASH_MISMATCH",
+                    reason=(
+                        f"防篡改重核拦截：核心图 `{fig_id}`（运行 `{run_id}`）的 PNG 位图文件 SHA-256 "
+                        "缺失、格式非法或与 `run_meta.json` 记录不一致。"
+                    ),
+                    suggestion="禁止省略哈希或手工替换成品图；请由上游计算脚本重新生成带完整 `png_sha256` 的图表与 `run_meta.json`。",
+                    details={"run_id": run_id, "figure_id": fig_id, "kind": "png"},
+                )
 
             vec_kind = fig["vector_kind"]
             rec_vec = (
@@ -1134,23 +1286,18 @@ def _validate_formal_runs_and_figure_audits(validated_runs: list[dict[str, Any]]
             )
             if rec_vec is None or str(rec_vec).strip() == "":
                 rec_vec = fig.get("recorded_vector_sha256")
-            if rec_vec is not None and str(rec_vec).strip() != "":
-                rec_vec_s = str(rec_vec).strip().lower()
-                if not SHA256_HEX_RE.fullmatch(rec_vec_s) or rec_vec_s != fig["vector_sha256"].lower():
-                    raise PlottingError(
-                        exit_code=EXIT_DATA,
-                        error_code="FIGURE_HASH_MISMATCH",
-                        reason=(
-                            f"防篡改重核拦截：核心图 `{fig_id}`（运行 `{run_id}`）的 {vec_kind.upper()} 矢量图 SHA-256 "
-                            "与 `run_meta.json` 记录不一致，矢量图疑似被事后替换。"
-                        ),
-                        suggestion="请由上游计算脚本重新生成配套 PNG 与矢量图后再签发正式报告。",
-                        details={
-                            "run_id": run_id,
-                            "figure_id": fig_id,
-                            "vector_kind": vec_kind,
-                        },
-                    )
+            rec_vec_s = str(rec_vec or "").strip().lower()
+            if not SHA256_HEX_RE.fullmatch(rec_vec_s) or rec_vec_s != fig["vector_sha256"].lower():
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="FIGURE_HASH_MISMATCH",
+                    reason=(
+                        f"防篡改重核拦截：核心图 `{fig_id}`（运行 `{run_id}`）的 {vec_kind.upper()} 矢量图 SHA-256 "
+                        "缺失、格式非法或与 `run_meta.json` 记录不一致。"
+                    ),
+                    suggestion="请由上游计算脚本重新生成带完整矢量图哈希的配套 PNG 与矢量图后再签发正式报告。",
+                    details={"run_id": run_id, "figure_id": fig_id, "kind": vec_kind},
+                )
 
             audit = fig.get("audit")
             if not isinstance(audit, dict) or not audit:
@@ -1255,6 +1402,8 @@ def _extract_finding_text_for_binding(
     finding_index: int,
 ) -> str | None:
     """根据 (finding_category, finding_index) 读取 report_spec 中对应的自由正文与标题。"""
+    if category == "inconclusive" and finding_index == 0:
+        return str(spec.get("verdict_summary") or "").strip() or None
     field_map = {
         "confirmed": "confirmed_findings",
         "exploratory": "exploratory_clues",
@@ -1290,19 +1439,25 @@ def _validate_and_resolve_fact_bindings(
             suggestion="请为每条核心发现配置 `fact_bindings`（指定 run_id、table、row_filter、effect_col、fdr_col 等字段），以便由程序直接从底表生成锁定事实卡。",
         )
 
-    # 索引所有已通过前置校验的底表：按 (run_id, 规范相对路径) 与 (run_id, 文件名)
+    # 索引所有已通过前置校验的底表：按 (run_id, 规范 POSIX 相对路径) 与 (run_id, 文件名)
     tables_by_run_ref: dict[tuple[str, str], Path] = {}
     tables_by_run_name: dict[tuple[str, str], list[Path]] = {}
     for run in validated_runs:
         rid = str(run["run_id"])
         for t in run["tables"]:
-            ref_norm = str(t["ref"]).replace("\\", "/").lstrip("./")
+            ref_norm = _normalize_rel_posix_ref(str(t["ref"]))
             src_p: Path = t["source_path"]
             tables_by_run_ref[(rid, ref_norm)] = src_p
             tables_by_run_name.setdefault((rid, src_p.name), []).append(src_p)
 
     table_cache: dict[Path, pd.DataFrame] = {}
+    table_inspect_cache: dict[Path, dict[str, Any]] = {}
     resolved_cards: list[dict[str, Any]] = []
+    category_to_spec_field = {
+        "confirmed": "confirmed_findings",
+        "exploratory": "exploratory_clues",
+        "negative": "negative_results",
+    }
 
     for b_idx, binding in enumerate(raw_bindings, 1):
         if not isinstance(binding, dict):
@@ -1326,14 +1481,48 @@ def _validate_and_resolve_fact_bindings(
         if isinstance(finding_index, bool) or not isinstance(finding_index, int) or finding_index < 0:
             raise PlottingError(
                 exit_code=EXIT_DATA,
-                error_code="INVALID_FACT_BINDING",
-                reason=f"绑定 `{binding_id}` 的 `finding_index` 必须为非负整数。",
-                suggestion="请填写对应发现条目在数组中的 0 起始索引。",
-                details={"binding_id": binding_id},
+                error_code="FACT_BINDING_INVALID_INDEX",
+                reason=f"绑定 `{binding_id}` 的 `finding_index`（{finding_index!r}）必须为非负整数。",
+                suggestion="请填写对应发现条目在数组中的有效 0 起始索引，禁止越界或非法索引绕过正文核查。",
+                details={"binding_id": binding_id, "finding_category": finding_category},
+            )
+        if finding_category in category_to_spec_field:
+            target_list = spec.get(category_to_spec_field[finding_category]) or []
+            if not isinstance(target_list, list) or finding_index >= len(target_list):
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="FACT_BINDING_INVALID_INDEX",
+                    reason=(
+                        f"绑定 `{binding_id}` 的 `finding_index`（{finding_index}）超出 "
+                        f"`{category_to_spec_field[finding_category]}` 列表长度（{len(target_list)}），"
+                        "正式模式严禁越界索引跳过对应正文的一致性核验。"
+                    ),
+                    suggestion="请核对 `finding_category` 与 `finding_index` 使之准确指向报告中真实存在的发现条目。",
+                    details={
+                        "binding_id": binding_id,
+                        "finding_category": finding_category,
+                        "finding_index": finding_index,
+                        "list_length": len(target_list),
+                    },
+                )
+        elif spec["verdict"].strip() != "inconclusive" or finding_index != 0:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="FACT_BINDING_INVALID_INDEX",
+                reason=(
+                    f"绑定 `{binding_id}` 指定了 `finding_category='inconclusive'` 且索引为 {finding_index}，"
+                    "但当前报告裁决并非 `inconclusive` 或索引不为 0。"
+                ),
+                suggestion="请将 `finding_category` 与 `finding_index` 对应到实际存在的发现列表项。",
+                details={
+                    "binding_id": binding_id,
+                    "finding_category": finding_category,
+                    "finding_index": finding_index,
+                },
             )
 
         run_id = str(binding.get("run_id") or "").strip()
-        table_ref = str(binding.get("table") or "").strip().replace("\\", "/").lstrip("./")
+        table_ref = _normalize_rel_posix_ref(str(binding.get("table") or ""))
         row_filter = binding.get("row_filter")
         effect_col = str(binding.get("effect_col") or "").strip()
         fdr_col = str(binding.get("fdr_col") or "bh_fdr").strip()
@@ -1363,7 +1552,7 @@ def _validate_and_resolve_fact_bindings(
 
         table_path = tables_by_run_ref.get((run_id, table_ref))
         if table_path is None:
-            name_cands = tables_by_run_name.get((run_id, Path(table_ref).name), [])
+            name_cands = tables_by_run_name.get((run_id, PurePosixPath(table_ref).name), [])
             if len(name_cands) == 1:
                 table_path = name_cands[0]
         if table_path is None:
@@ -1373,6 +1562,21 @@ def _validate_and_resolve_fact_bindings(
                 reason=f"绑定 `{binding_id}` 指向的底表 `{run_id}:{table_ref}` 未在已校验的上游 `run_meta.json` 中找到。",
                 suggestion="请检查 `run_id` 与 `table` 路径是否与 `run_meta.json` 中登记的底表完全一致。",
                 details={"binding_id": binding_id, "run_id": run_id, "table": table_ref},
+            )
+
+        # 隐私拦截：严禁将 fact_bindings 指向含个体明细的隐私表（如 patient_scores.csv / 含 patient_id 等列）
+        if table_path not in table_inspect_cache:
+            table_inspect_cache[table_path] = _inspect_table_for_report(table_path, max_rows=1)
+        if table_inspect_cache[table_path].get("is_individual"):
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="FACT_BINDING_PRIVACY_FORBIDDEN",
+                reason=(
+                    f"隐私隔离拦截：绑定 `{binding_id}` 试图绑定个体级明细表 `{table_ref}`，"
+                    "严禁将含患者个体信息或个体明细列的表格渲染进主报告事实卡。"
+                ),
+                suggestion="请将 `fact_bindings` 改指向脱敏汇总统计底表（如 `tables/03_validation_results.csv`）。",
+                details={"binding_id": binding_id, "table": table_ref},
             )
 
         if table_path not in table_cache:
@@ -2606,10 +2810,15 @@ def cmd_report(args: argparse.Namespace) -> int:
     redteam_record: dict[str, Any] | None = None
     locked_fact_cards: list[dict[str, Any]] = []
     if delivery_mode == "formal":
+        formal_allowed_roots = (
+            list(explicit_roots)
+            if explicit_roots
+            else [r["meta_path"].parent for r in validated_runs] + [out_dir]
+        )
         redteam_record = _validate_redteam_review(
             getattr(args, "redteam_review", None), validated_runs
         )
-        _validate_formal_runs_and_figure_audits(validated_runs)
+        _validate_formal_runs_and_figure_audits(validated_runs, formal_allowed_roots)
         locked_fact_cards = _validate_and_resolve_fact_bindings(spec, validated_runs)
 
     bundle_dir = out_dir / "audit_bundle"
