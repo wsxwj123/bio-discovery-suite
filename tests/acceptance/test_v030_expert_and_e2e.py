@@ -1555,7 +1555,8 @@ def test_08_validation_multivariate_cond_number_and_vif_warning_no_auto_drop(
     tmp_path: Path,
 ) -> None:
     """§5.2：多因素连续与二分类回归均输出 design_cond_number 与主特征 vif；高 VIF (>5) 仅告警严禁自动删变量。"""
-    n = 60
+    # n=90 使二分类少数类 >= 35（当前种子下 44 例），3 个预测变量满足 EPV >= 10 门禁
+    n = 90
     rng = np.random.default_rng(3008)
     samples = [f"S{i:02d}" for i in range(1, n + 1)]
     sig_genes = [f"SIG{i:02d}" for i in range(1, 9)]
