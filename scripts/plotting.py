@@ -23,6 +23,7 @@ import re
 import shutil
 import stat
 import sys
+import tempfile
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -211,8 +212,8 @@ NEGATION_TOKEN_RE = re.compile(
     r"(?:未|不|无|非|没|尚无|尚未|\bnot\b|\bno\b|\bnon-)",
     re.IGNORECASE,
 )
-RAW_PVALUE_COL_NAMES: frozenset[str] = frozenset(
-    {"p", "pval", "p_val", "pvalue", "p_value", "raw_p", "raw_pvalue", "nominal_p"}
+ALLOWED_PARENT_DATA_SUFFIXES: frozenset[str] = frozenset(
+    {".csv", ".tsv", ".tab", ".txt", ".json", ".parquet", ".h5ad", ".xlsx", ".xls", ".gz"}
 )
 
 
@@ -1052,26 +1053,78 @@ def _compute_spec_summary_sha256(spec: dict[str, Any]) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
-def _parse_optional_bool_cell(val: Any) -> bool | None:
-    """解析底表单元格中的布尔标记（容忍 CSV 字符串化），空值或非布尔返回 None。"""
+def _parse_strict_bool_cell(val: Any) -> tuple[str, bool | str | None]:
+    """严格解析底表布尔标记，区分空值('empty')、合法布尔('bool')与非法串('invalid')。"""
     if isinstance(val, bool):
-        return val
+        return ("bool", val)
     if val is None or pd.isna(val):
-        return None
+        return ("empty", None)
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         if math.isnan(val):
-            return None
+            return ("empty", None)
         if val == 0:
-            return False
+            return ("bool", False)
         if val == 1:
-            return True
-        return None
-    s = str(val).strip().lower()
-    if s in {"true", "yes", "1"}:
-        return True
-    if s in {"false", "no", "0"}:
-        return False
-    return None
+            return ("bool", True)
+        return ("invalid", str(val))
+    s = str(val).strip()
+    if not s:
+        return ("empty", None)
+    s_low = s.lower()
+    if s_low in {"true", "yes", "1"}:
+        return ("bool", True)
+    if s_low in {"false", "no", "0"}:
+        return ("bool", False)
+    return ("invalid", s)
+
+
+def _collect_row_model_validity_issues(row: Any, df_columns: Any) -> list[str]:
+    """收集底表行中的模型收敛、秩亏、分离与惩罚回退等统计有效性失效项。"""
+    cols = set(df_columns)
+    invalid_reasons: list[str] = []
+
+    for false_bad_col, label in (
+        ("converged", "模型未收敛（converged=False）"),
+        ("cox_converged", "Cox 模型未收敛（cox_converged=False）"),
+        ("hc3_valid", "HC3 稳健标准误失效（hc3_valid=False）"),
+        ("design_full_rank", "设计矩阵秩亏（design_full_rank=False）"),
+    ):
+        if false_bad_col in cols:
+            kind, parsed = _parse_strict_bool_cell(row[false_bad_col])
+            if kind == "bool" and parsed is False:
+                invalid_reasons.append(label)
+            elif kind == "invalid":
+                invalid_reasons.append(f"模型有效性字段 `{false_bad_col}` 含无法解析为布尔的非法值")
+
+    for true_bad_col, label in (
+        ("used_l2_fallback", "触发了 L2 惩罚回退（used_l2_fallback=True）"),
+        ("separation_detected", "检测到完全/准完全分离（separation_detected=True）"),
+    ):
+        if true_bad_col in cols:
+            kind, parsed = _parse_strict_bool_cell(row[true_bad_col])
+            if kind == "bool" and parsed is True:
+                invalid_reasons.append(label)
+            elif kind == "invalid":
+                invalid_reasons.append(f"模型有效性字段 `{true_bad_col}` 含无法解析为布尔的非法值")
+
+    if "penalizer_used" in cols:
+        raw_pen = row["penalizer_used"]
+        if raw_pen is None or isinstance(raw_pen, bool):
+            invalid_reasons.append("惩罚项字段 `penalizer_used` 非有效非负有限数值")
+        else:
+            try:
+                pen_val = float(raw_pen)
+            except (TypeError, ValueError):
+                invalid_reasons.append("惩罚项字段 `penalizer_used` 无法解析为非负有限数值")
+            else:
+                if not math.isfinite(pen_val) or pen_val < 0.0:
+                    invalid_reasons.append("惩罚项字段 `penalizer_used` 为非有限值（NaN/Inf）或负值")
+                elif pen_val > 0.0:
+                    invalid_reasons.append(
+                        f"使用了惩罚项回退（penalizer_used={_format_locked_number(pen_val)} > 0）"
+                    )
+
+    return invalid_reasons
 
 
 def _check_confirmed_row_model_validity(
@@ -1082,28 +1135,7 @@ def _check_confirmed_row_model_validity(
     table_ref: str,
 ) -> None:
     """formal 模式下对 confirmed 绑定命中行执行模型收敛与统计有效性硬拦截。"""
-    cols = set(df_columns)
-    invalid_reasons: list[str] = []
-
-    for false_bad_col, label in (
-        ("converged", "模型未收敛（converged=False）"),
-        ("cox_converged", "Cox 模型未收敛（cox_converged=False）"),
-        ("hc3_valid", "HC3 稳健标准误失效（hc3_valid=False）"),
-    ):
-        if false_bad_col in cols and _parse_optional_bool_cell(row[false_bad_col]) is False:
-            invalid_reasons.append(label)
-
-    if "used_l2_fallback" in cols and _parse_optional_bool_cell(row["used_l2_fallback"]) is True:
-        invalid_reasons.append("触发了 L2 惩罚回退（used_l2_fallback=True）")
-
-    if "penalizer_used" in cols and pd.notna(row["penalizer_used"]):
-        try:
-            pen_val = float(row["penalizer_used"])
-        except (TypeError, ValueError):
-            pen_val = 0.0
-        if math.isfinite(pen_val) and pen_val > 0.0:
-            invalid_reasons.append(f"使用了惩罚项回退（penalizer_used={_format_locked_number(pen_val)} > 0）")
-
+    invalid_reasons = _collect_row_model_validity_issues(row, df_columns)
     if invalid_reasons:
         raise PlottingError(
             exit_code=EXIT_DATA,
@@ -1193,7 +1225,7 @@ def _build_draft_review_manifest(
             if src_path.suffix.lower() not in {".csv", ".tsv"}:
                 continue
             inspected = _inspect_table_for_report(src_path, max_rows=1)
-            if inspected.get("is_individual"):
+            if inspected.get("is_individual") or not inspected.get("is_whitelisted_summary"):
                 continue
 
             sep = "\t" if src_path.suffix.lower() == ".tsv" else ","
@@ -1214,12 +1246,12 @@ def _build_draft_review_manifest(
             ci_upper_col = lower_to_orig.get("ci_upper") or lower_to_orig.get("hc3_ci_upper")
             id_cols = [lower_to_orig[c] for c in id_col_candidates if c in lower_to_orig]
             if not id_cols:
-                # 回退为非数值标识列
+                # 回退为非数值标识列（兼容 pandas StringDtype / PyArrow 字符串列）
                 id_cols = [
                     str(c)
                     for c in df.columns
                     if str(c) not in {effect_col, *available_fdr_cols, ci_lower_col, ci_upper_col}
-                    and df[c].dtype == object
+                    and (pd.api.types.is_string_dtype(df[c]) or df[c].dtype == object)
                 ][:3]
             if not id_cols:
                 continue
@@ -1273,11 +1305,16 @@ def _build_draft_review_manifest(
                 else:
                     direction = "neutral"
                 is_sig = bool(fdr_val < 0.05)
+                row_model_valid = len(_collect_row_model_validity_issues(row, df.columns)) == 0
 
                 binding_item: dict[str, Any] = {
                     "binding_id": "",
                     "finding_index": 0,
-                    "finding_category": "confirmed" if (is_sig and has_confirmed_entries) else "exploratory",
+                    "finding_category": (
+                        "confirmed"
+                        if (is_sig and has_confirmed_entries and row_model_valid)
+                        else "exploratory"
+                    ),
                     "run_id": run_id,
                     "table": rel_ref,
                     "row_filter": row_filter,
@@ -1297,7 +1334,8 @@ def _build_draft_review_manifest(
                         pass
 
                 model_str = str(row_filter.get("model") or row_filter.get("analysis_type") or "").lower()
-                priority_rank = 0 if (is_val_results and "multivariate" in model_str) else (1 if is_val_results else 2)
+                base_rank = 0 if (is_val_results and "multivariate" in model_str) else (1 if is_val_results else 2)
+                priority_rank = base_rank if row_model_valid else (base_rank + 10)
                 per_table_candidates.append((priority_rank, fdr_val, binding_item))
 
             per_table_candidates.sort(key=lambda item: (item[0], item[1]))
@@ -1477,6 +1515,60 @@ def _validate_redteam_review(
             )
         reviewed_table_keys.add(resolved_key)
 
+    # 若红队记录附带了 reviewed_figure_hashes，则逐项重核当前实际图表 SHA-256
+    if "reviewed_figure_hashes" in rt and rt["reviewed_figure_hashes"] is not None:
+        raw_fig_hashes = rt["reviewed_figure_hashes"]
+        if not isinstance(raw_fig_hashes, dict) or len(raw_fig_hashes) == 0:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="REDTEAM_HASH_MISMATCH",
+                reason="审后防篡改重核失败：红队审计记录中的 `reviewed_figure_hashes` 必须为非空映射字典。",
+                suggestion="请基于 `--mode draft` 生成的 `figure_hashes` 重新完成独立红队审稿后再签发正式报告。",
+                details={"field": "reviewed_figure_hashes"},
+            )
+        actual_figure_hashes: dict[str, str] = {}
+        bare_fig_to_keys: dict[str, list[str]] = {}
+        for run in validated_runs:
+            rid = str(run["run_id"])
+            for fig in run["figures"]:
+                for ref_field, sha_field in (("png_ref", "png_sha256"), ("vector_ref", "vector_sha256")):
+                    rel_norm = _normalize_rel_posix_ref(str(fig[ref_field]))
+                    full_key = f"{rid}:{rel_norm}"
+                    actual_figure_hashes[full_key] = str(fig[sha_field]).lower()
+                    bare_fig_to_keys.setdefault(rel_norm, []).append(full_key)
+        for raw_fk, raw_fsha in raw_fig_hashes.items():
+            norm_fk = _normalize_reviewed_table_key(str(raw_fk))
+            resolved_fk: str | None = None
+            if norm_fk in actual_figure_hashes:
+                resolved_fk = norm_fk
+            elif ":" not in norm_fk:
+                cands = bare_fig_to_keys.get(norm_fk, [])
+                if len(cands) == 1:
+                    resolved_fk = cands[0]
+            exp_fsha = str(raw_fsha or "").strip().lower()
+            if resolved_fk is None or not SHA256_HEX_RE.fullmatch(exp_fsha):
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="REDTEAM_HASH_MISMATCH",
+                    reason=(
+                        f"审后防篡改重核失败：红队审计记录中的图表指纹条目 `{raw_fk}` "
+                        "未命中当前上游图表或 SHA-256 格式非法。"
+                    ),
+                    suggestion="请基于当前未修改的上游图表重新执行 `--mode draft` 与独立红队审稿后再签发正式报告。",
+                    details={"figure_key": str(raw_fk)},
+                )
+            if actual_figure_hashes[resolved_fk] != exp_fsha:
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="REDTEAM_HASH_MISMATCH",
+                    reason=(
+                        f"审后篡改拦截：图表 `{resolved_fk}` 当前 SHA-256 与红队审计记录中的已审哈希不一致，"
+                        "图表在红队审稿完成后被修改或替换过。"
+                    ),
+                    suggestion="严禁在独立红队审稿后改动图表；请恢复原图或重新触发独立红队审稿后再运行 `--mode formal`。",
+                    details={"figure_key": resolved_fk},
+                )
+
     # 若红队记录附带了 draft_summary_sha256，则重核候选报告摘要指纹
     if "draft_summary_sha256" in rt and rt["draft_summary_sha256"] is not None:
         exp_draft_sha = str(rt["draft_summary_sha256"]).strip().lower()
@@ -1496,6 +1588,23 @@ def _validate_redteam_review(
     return rt, reviewed_table_keys
 
 
+def _is_safe_direct_parent_dir(parent_dir: Path) -> bool:
+    """判定目录是否适合作为单级直属数据文件豁免父目录（排除系统根、盘符根、家目录及公共临时目录根）。"""
+    parent_real = Path(os.path.realpath(parent_dir))
+    if parent_real.parent == parent_real:
+        return False
+    forbidden_reals: set[Path] = {
+        Path(os.path.realpath("/")),
+        Path(os.path.realpath(str(Path.home()))),
+        Path(os.path.realpath(tempfile.gettempdir())),
+        Path(tempfile.gettempdir()).resolve(),
+    }
+    for sys_tmp in ("/tmp", "/var/tmp"):
+        if os.path.exists(sys_tmp):
+            forbidden_reals.add(Path(os.path.realpath(sys_tmp)))
+    return parent_real not in forbidden_reals
+
+
 def _validate_formal_input_path_in_bounds(
     raw_ref: str,
     run_dir: Path,
@@ -1503,6 +1612,7 @@ def _validate_formal_input_path_in_bounds(
     *,
     run_id: str,
     role: str,
+    allow_direct_parent_data_file: bool = False,
 ) -> Path:
     """校验 formal 模式下 input_files[*].path 位于 allowed_roots 子树内、逐级无 symlink 且存在（文件或目录）。"""
     norm_ref_str = raw_ref.strip().replace("\\", "/")
@@ -1512,6 +1622,7 @@ def _validate_formal_input_path_in_bounds(
         ref_path = Path(rel_posix) if rel_posix else Path(norm_ref_str)
     safe_filename = ref_path.name or norm_ref_str
     run_dir_real = Path(os.path.realpath(run_dir))
+    via_direct_parent = False
 
     if ref_path.is_absolute():
         lexical_candidate = _normalize_darwin_system_alias(Path(os.path.normpath(str(ref_path))))
@@ -1529,6 +1640,29 @@ def _validate_formal_input_path_in_bounds(
                 lexical_candidate = root_real / rel
                 matched_root = root_real
                 break
+        if matched_root is None and allow_direct_parent_data_file:
+            # 严格收紧的单级同目录数据文件豁免：
+            # 仅允许绝对路径直接挂在 run_dir.parent 下（深度=1、非隐藏、数据后缀白名单、常规文件），
+            # 严禁进入任何兄弟子目录、隐藏文件或公共临时/系统/家目录根。
+            run_parent_real = Path(os.path.realpath(run_dir_real.parent))
+            run_parent_lex = _normalize_darwin_system_alias(
+                Path(os.path.normpath(os.path.abspath(str(run_dir.parent))))
+            )
+            if _is_safe_direct_parent_dir(run_parent_real):
+                direct_cand: Path | None = None
+                if lexical_candidate.parent == run_parent_real:
+                    direct_cand = lexical_candidate
+                elif lexical_candidate.parent == run_parent_lex:
+                    direct_cand = run_parent_real / lexical_candidate.name
+                if (
+                    direct_cand is not None
+                    and direct_cand.name
+                    and not direct_cand.name.startswith(".")
+                    and direct_cand.suffix.lower() in ALLOWED_PARENT_DATA_SUFFIXES
+                ):
+                    lexical_candidate = direct_cand
+                    matched_root = run_parent_real
+                    via_direct_parent = True
     else:
         lexical_candidate = Path(os.path.normpath(str(run_dir_real / ref_path)))
         matched_root = None
@@ -1598,12 +1732,26 @@ def _validate_formal_input_path_in_bounds(
             suggestion="请确保所有上游输入真实存放在允许的目录子树内。",
             details={"run_id": run_id, "role": role, "filename": safe_filename},
         )
+    if via_direct_parent:
+        final_st = os.lstat(lexical_candidate)
+        if not stat.S_ISREG(final_st.st_mode) or final_real.parent != matched_root:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="ASSET_PATH_OUT_OF_BOUNDS",
+                reason=(
+                    f"安全门禁拦截了非单级常规数据文件的父目录输入（运行 `{run_id}`，文件名 `{safe_filename}`）。"
+                ),
+                suggestion="请通过 `--allowed-asset-root` 显式授权外部目录后重试。",
+                details={"run_id": run_id, "role": role, "filename": safe_filename},
+            )
     return lexical_candidate
 
 
 def _validate_formal_runs_and_figure_audits(
     validated_runs: list[dict[str, Any]],
     allowed_roots: list[Path],
+    *,
+    allow_direct_parent_data_files: bool = False,
 ) -> None:
     """formal 模式门禁 3：全文件/目录输入 SHA-256 强制重核、图表 SHA-256 强制重核与保真度 audit 6 项硬校验。"""
     for run in validated_runs:
@@ -1659,7 +1807,12 @@ def _validate_formal_runs_and_figure_audits(
                 )
 
             p = _validate_formal_input_path_in_bounds(
-                raw_path, run_dir, allowed_roots, run_id=run_id, role=role
+                raw_path,
+                run_dir,
+                allowed_roots,
+                run_id=run_id,
+                role=role,
+                allow_direct_parent_data_file=allow_direct_parent_data_files,
             )
             actual_sha = _compute_path_content_sha256(p).lower()
             if actual_sha != rec_sha:
@@ -3310,26 +3463,19 @@ def cmd_report(args: argparse.Namespace) -> int:
     redteam_record: dict[str, Any] | None = None
     locked_fact_cards: list[dict[str, Any]] = []
     if delivery_mode == "formal":
-        if explicit_roots:
-            formal_allowed_roots = list(explicit_roots)
-        else:
-            formal_allowed_roots = [r["meta_path"].parent for r in validated_runs] + [out_dir]
-            # 兼容真实上游常见目录布局（如 project/input.csv + project/val_run/run_meta.json）：
-            # 仅在未显式指定 --allowed-asset-root 且 run_dir.parent 非系统/临时/家目录根时纳入其直属项目父目录
-            disallowed_parent_reals = {
-                Path(os.path.realpath("/")),
-                Path(os.path.realpath("/tmp")),
-                Path(os.path.realpath(str(Path.home()))),
-            }
-            for r in validated_runs:
-                run_parent = r["meta_path"].parent.parent
-                run_parent_real = Path(os.path.realpath(run_parent))
-                if run_parent_real not in disallowed_parent_reals and run_parent_real.parent != run_parent_real:
-                    formal_allowed_roots.append(run_parent)
+        formal_allowed_roots = (
+            list(explicit_roots)
+            if explicit_roots
+            else [r["meta_path"].parent for r in validated_runs] + [out_dir]
+        )
         redteam_record, reviewed_table_keys = _validate_redteam_review(
             getattr(args, "redteam_review", None), validated_runs, spec
         )
-        _validate_formal_runs_and_figure_audits(validated_runs, formal_allowed_roots)
+        _validate_formal_runs_and_figure_audits(
+            validated_runs,
+            formal_allowed_roots,
+            allow_direct_parent_data_files=not bool(explicit_roots),
+        )
         locked_fact_cards = _validate_and_resolve_fact_bindings(
             spec,
             validated_runs,

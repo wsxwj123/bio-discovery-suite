@@ -3249,3 +3249,312 @@ def test_v030_plotting_draft_manifest_and_hardened_formal_gates(
         extra_args=["--allowed-asset-root", str(run_dir), str(shared_root)],
     )
     assert rc_rel == 0
+
+
+def test_v030_security_review_fixes_parent_boundary_model_validity_and_clearance(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """覆盖安全审查 P0 #2 / P1 #7 / P1 #8：父目录单级收紧、模型失效全覆盖、图哈希重核、白名单草稿与综合 clearance。"""
+    import tempfile
+
+    # --- P0 #2: 严禁将 run_dir.parent 递归纳入 allowed_roots；仅放行非系统/临时根的单级非隐藏数据文件 ---
+    proj_dir = tmp_path / "proj_workspace"
+    run_parent_assets = _make_unit_formal_assets(
+        proj_dir,
+        table_rows=[
+            {
+                "endpoint": "OS",
+                "model": "multivariate",
+                "hr": 0.62,
+                "ci_lower": 0.41,
+                "ci_upper": 0.93,
+                "bh_fdr": 0.02,
+                "converged": True,
+                "cox_converged": True,
+                "hc3_valid": True,
+                "design_full_rank": True,
+                "separation_detected": False,
+                "used_l2_fallback": False,
+                "penalizer_used": 0.0,
+            }
+        ],
+    )
+
+    base_spec = {
+        "project_title": "安全边界与有效性加固验证",
+        "research_question": "验证单级父目录边界与模型有效性",
+        "verdict": "confirmed",
+        "verdict_summary": "OS 保护性关联。",
+        "confirmed_findings": [{"title": "OS", "text": "OS 保护效应。", "figure_id": "fig1"}],
+        "exploratory_clues": [],
+        "negative_results": [],
+        "limitations_and_confounders": ["测试局限。"],
+        "wetlab_priorities": ["复核。"],
+        "figure_notes": {"fig1": "森林图。"},
+        "fact_bindings": [
+            {
+                "binding_id": "fb_os",
+                "finding_index": 0,
+                "finding_category": "confirmed",
+                "run_id": "u_formal_1",
+                "table": "tables/03_validation_results.csv",
+                "row_filter": {"endpoint": "OS", "model": "multivariate"},
+                "effect_col": "hr",
+                "fdr_col": "bh_fdr",
+                "ci_lower_col": "ci_lower",
+                "ci_upper_col": "ci_upper",
+                "claimed_significant": True,
+                "claimed_direction": "negative",
+            }
+        ],
+    }
+
+    def _run_formal_with_input(
+        meta_p: Path, rt_p: Path, spec_d: dict[str, Any], out_dir: Path
+    ) -> tuple[int, dict[str, Any]]:
+        sp = tmp_path / f"{out_dir.name}_spec.json"
+        sp.write_text(json.dumps(spec_d, ensure_ascii=False, indent=2), encoding="utf-8")
+        capsys.readouterr()
+        rc = plotting.main(
+            [
+                "report",
+                "--mode",
+                "formal",
+                "--redteam-review",
+                str(rt_p),
+                "--runs",
+                str(meta_p),
+                "--summary-spec",
+                str(sp),
+                "--output-dir",
+                str(out_dir),
+                "--json",
+            ]
+        )
+        return rc, json.loads(capsys.readouterr().out)
+
+    # (a) 工作区单级同目录非隐藏 .csv -> 正常放行
+    sibling_csv = proj_dir / "direct_sibling_expr.csv"
+    sibling_csv.write_text("gene,S1\nG1,6.5\n", encoding="utf-8")
+    meta_sib = json.loads(run_parent_assets["meta"].read_text(encoding="utf-8"))
+    meta_sib["input_files"] = [
+        {"role": "matrix", "path": str(sibling_csv), "sha256": plotting._sha256_file(sibling_csv)}
+    ]
+    run_parent_assets["meta"].write_text(json.dumps(meta_sib, ensure_ascii=False, indent=2), encoding="utf-8")
+    rc_sib_ok, _ = _run_formal_with_input(
+        run_parent_assets["meta"], run_parent_assets["redteam"], base_spec, tmp_path / "out_sib_ok"
+    )
+    assert rc_sib_ok == 0
+
+    # (b) 兄弟子目录 ../other_proj/.env 与 ../other_proj/leak.csv -> 均拦截 ASSET_PATH_OUT_OF_BOUNDS
+    other_proj = proj_dir / "other_proj"
+    other_proj.mkdir()
+    for bad_name in (".env", "leak.csv"):
+        bad_file = other_proj / bad_name
+        bad_file.write_text("SECRET=1\n", encoding="utf-8")
+        meta_bad = json.loads(run_parent_assets["meta"].read_text(encoding="utf-8"))
+        meta_bad["input_files"] = [
+            {"role": "matrix", "path": str(bad_file), "sha256": plotting._sha256_file(bad_file)}
+        ]
+        run_parent_assets["meta"].write_text(json.dumps(meta_bad, ensure_ascii=False, indent=2), encoding="utf-8")
+        rc_b, pay_b = _run_formal_with_input(
+            run_parent_assets["meta"], run_parent_assets["redteam"], base_spec, tmp_path / f"out_other_{bad_name.strip('.')}"
+        )
+        assert rc_b == 20 and pay_b["error_code"] == "ASSET_PATH_OUT_OF_BOUNDS"
+
+    # (c) 直接挂在 run_dir.parent 下的隐藏文件 .env -> 拦截 ASSET_PATH_OUT_OF_BOUNDS
+    hidden_env = proj_dir / ".env"
+    hidden_env.write_text("API_KEY=SECRET\n", encoding="utf-8")
+    meta_hid = json.loads(run_parent_assets["meta"].read_text(encoding="utf-8"))
+    meta_hid["input_files"] = [
+        {"role": "matrix", "path": str(hidden_env), "sha256": plotting._sha256_file(hidden_env)}
+    ]
+    run_parent_assets["meta"].write_text(json.dumps(meta_hid, ensure_ascii=False, indent=2), encoding="utf-8")
+    rc_hid, pay_hid = _run_formal_with_input(
+        run_parent_assets["meta"], run_parent_assets["redteam"], base_spec, tmp_path / "out_hidden_env"
+    )
+    assert rc_hid == 20 and pay_hid["error_code"] == "ASSET_PATH_OUT_OF_BOUNDS"
+
+    # (d) 相对路径 ../direct_sibling_expr.csv 不对 run_dir.parent 回退 -> 拦截 ASSET_PATH_OUT_OF_BOUNDS
+    meta_rel_up = json.loads(run_parent_assets["meta"].read_text(encoding="utf-8"))
+    meta_rel_up["input_files"] = [
+        {"role": "matrix", "path": "../direct_sibling_expr.csv", "sha256": plotting._sha256_file(sibling_csv)}
+    ]
+    run_parent_assets["meta"].write_text(json.dumps(meta_rel_up, ensure_ascii=False, indent=2), encoding="utf-8")
+    rc_rel_up, pay_rel_up = _run_formal_with_input(
+        run_parent_assets["meta"], run_parent_assets["redteam"], base_spec, tmp_path / "out_rel_up"
+    )
+    assert rc_rel_up == 20 and pay_rel_up["error_code"] == "ASSET_PATH_OUT_OF_BOUNDS"
+
+    # (e) tempfile.gettempdir() 直接作为 run_dir.parent 时，同级文件必须拦截 ASSET_PATH_OUT_OF_BOUNDS
+    sys_tmp_root = Path(tempfile.gettempdir()).resolve()
+    assert plotting._is_safe_direct_parent_dir(sys_tmp_root) is False
+    fake_run_under_tmp = sys_tmp_root / "bds_unit_fake_run_boundary"
+    fake_sibling_in_tmp = sys_tmp_root / "bds_unit_sibling.csv"
+    with pytest.raises(plotting.PlottingError) as ei_tmp:
+        plotting._validate_formal_input_path_in_bounds(
+            str(fake_sibling_in_tmp),
+            fake_run_under_tmp,
+            [fake_run_under_tmp],
+            run_id="tmp_run",
+            role="matrix",
+            allow_direct_parent_data_file=True,
+        )
+    assert ei_tmp.value.exit_code == 20 and ei_tmp.value.error_code == "ASSET_PATH_OUT_OF_BOUNDS"
+
+    # --- P1 #7: 模型有效性全覆盖 + reviewed_figure_hashes 闭环重核 + draft 仅白名单汇总表 ---
+    for tag, bad_overrides in (
+        ("pen_inf", {"penalizer_used": float("inf")}),
+        ("pen_nan", {"penalizer_used": float("nan")}),
+        ("pen_str", {"penalizer_used": "not_a_number"}),
+        ("rank_false", {"design_full_rank": False}),
+        ("sep_true", {"separation_detected": True}),
+        ("conv_garbage", {"converged": "garbage_bool"}),
+    ):
+        row = {
+            "endpoint": "OS",
+            "model": "multivariate",
+            "hr": 0.62,
+            "ci_lower": 0.41,
+            "ci_upper": 0.93,
+            "bh_fdr": 0.02,
+            "converged": True,
+            "cox_converged": True,
+            "hc3_valid": True,
+            "design_full_rank": True,
+            "separation_detected": False,
+            "used_l2_fallback": False,
+            "penalizer_used": 0.0,
+            **bad_overrides,
+        }
+        a_mv = _make_unit_formal_assets(tmp_path / f"mv_{tag}", table_rows=[row])
+        rc_mv, pay_mv = _run_formal_with_input(
+            a_mv["meta"], a_mv["redteam"], base_spec, tmp_path / f"out_mv_{tag}"
+        )
+        assert rc_mv == 20 and pay_mv["error_code"] == "MODEL_VALIDITY_FAILED", f"{tag}: {pay_mv}"
+
+    # reviewed_figure_hashes 篡改拦截 -> REDTEAM_HASH_MISMATCH
+    a_fig_rt = _make_unit_formal_assets(tmp_path / "rt_fig_hash")
+    rt_bad_fig = json.loads(a_fig_rt["redteam"].read_text(encoding="utf-8"))
+    rt_bad_fig["reviewed_figure_hashes"] = {"u_formal_1:figures/fig1.png": "0" * 64}
+    rt_bad_fig_path = tmp_path / "rt_bad_fig.json"
+    rt_bad_fig_path.write_text(json.dumps(rt_bad_fig, ensure_ascii=False), encoding="utf-8")
+    rc_rf, pay_rf = _run_formal_with_input(
+        a_fig_rt["meta"], rt_bad_fig_path, base_spec, tmp_path / "out_bad_fig_hash"
+    )
+    assert rc_rf == 20 and pay_rf["error_code"] == "REDTEAM_HASH_MISMATCH"
+
+    # draft_review_manifest 仅从白名单汇总表抽取推荐绑定，且失效模型行不标 confirmed
+    a_draft_wl = _make_unit_formal_assets(
+        tmp_path / "draft_wl",
+        table_rows=[
+            {
+                "endpoint": "OS_INVALID",
+                "model": "multivariate",
+                "hr": 0.55,
+                "ci_lower": 0.35,
+                "ci_upper": 0.85,
+                "bh_fdr": 0.001,
+                "hc3_valid": False,
+            },
+            {
+                "endpoint": "OS_VALID",
+                "model": "multivariate",
+                "hr": 0.62,
+                "ci_lower": 0.41,
+                "ci_upper": 0.93,
+                "bh_fdr": 0.02,
+                "hc3_valid": True,
+            },
+        ],
+    )
+    non_wl_csv = a_draft_wl["meta"].parent / "tables" / "misc_custom_export.csv"
+    pd.DataFrame([{"endpoint": "MISC", "model": "multivariate", "beta": 2.0, "bh_fdr": 0.0001}]).to_csv(
+        non_wl_csv, index=False
+    )
+    m_wl = json.loads(a_draft_wl["meta"].read_text(encoding="utf-8"))
+    m_wl["tables"].append("tables/misc_custom_export.csv")
+    a_draft_wl["meta"].write_text(json.dumps(m_wl, ensure_ascii=False, indent=2), encoding="utf-8")
+    sp_wl = tmp_path / "spec_draft_wl.json"
+    sp_wl.write_text(json.dumps({k: v for k, v in base_spec.items() if k != "fact_bindings"}, ensure_ascii=False), encoding="utf-8")
+    out_dwl = tmp_path / "out_draft_wl"
+    assert plotting.main(
+        ["report", "--mode", "draft", "--runs", str(a_draft_wl["meta"]), "--summary-spec", str(sp_wl), "--output-dir", str(out_dwl), "--json"]
+    ) == 0
+    dwl_manifest = json.loads((out_dwl / "draft_review_manifest.json").read_text(encoding="utf-8"))
+    assert all("misc_custom_export.csv" not in b["table"] for b in dwl_manifest["fact_bindings"])
+    by_ep = {b["row_filter"]["endpoint"]: b for b in dwl_manifest["fact_bindings"]}
+    assert by_ep["OS_VALID"]["finding_category"] == "confirmed"
+    assert by_ep["OS_INVALID"]["finding_category"] != "confirmed"
+
+    # --- P1 #8: scrna 分选合规但 batch_completely_confounded=True -> exploratory_only；纯 Bulk 传全局 cd45_enriched 不被误阻断 ---
+    conf_meta = tmp_path / "scrna_batch_confounded.csv"
+    pd.DataFrame(
+        [
+            {"sample_id": "S1", "patient_id": "P1", "group": "control", "batch": "B1"},
+            {"sample_id": "S2", "patient_id": "P2", "group": "control", "batch": "B1"},
+            {"sample_id": "S3", "patient_id": "P3", "group": "case", "batch": "B2"},
+            {"sample_id": "S4", "patient_id": "P4", "group": "case", "batch": "B2"},
+        ]
+    ).to_csv(conf_meta, index=False)
+    out_qc_conf = tmp_path / "out_qc_scrna_batch_conf"
+    rc_qconf = cohort.main(
+        [
+            "qc",
+            "--purpose",
+            "scrna",
+            "--metadata",
+            str(conf_meta),
+            "--patient-col",
+            "patient_id",
+            "--group-col",
+            "group",
+            "--batch-col",
+            "batch",
+            "--cell-sorting",
+            "unsorted",
+            "--sorting-evidence",
+            "Whole-tissue unsorted Methods",
+            "--target-compartment",
+            "malignant_epithelial",
+            "--output-dir",
+            str(out_qc_conf),
+            "--json",
+        ]
+    )
+    assert rc_qconf == 0
+    qconf_sum = json.loads((out_qc_conf / "qc_agent_summary.json").read_text(encoding="utf-8"))
+    assert qconf_sum["execution_ok"] is True
+    assert qconf_sum["summary"]["batch_completely_confounded"] is True
+    assert qconf_sum["scientific_clearance"] == "exploratory_only"
+
+    mixed_csv = tmp_path / "mixed_bulk_and_scrna.csv"
+    pd.DataFrame(
+        [
+            {"cohort_id": "BULK_COHORT", "sample_id": "B1", "patient_id": "PB1", "data_type": "bulk_tpm", "treatment_status": "naive"},
+            {"cohort_id": "SCRNA_COHORT", "sample_id": "SC1", "patient_id": "PS1", "data_type": "scrna_counts", "treatment_status": "naive"},
+        ]
+    ).to_csv(mixed_csv, index=False)
+    out_mixed = tmp_path / "out_mixed_screen"
+    rc_mix = cohort.main(
+        [
+            "screen",
+            "--input",
+            str(mixed_csv),
+            "--cell-sorting",
+            "cd45_enriched",
+            "--sorting-evidence",
+            "FACS CD45+",
+            "--target-compartment",
+            "malignant_epithelial",
+            "--output-dir",
+            str(out_mixed),
+            "--offline",
+            "--json",
+        ]
+    )
+    assert rc_mix == 0
+    mix_sum = json.loads((out_mixed / "cohort_agent_summary.json").read_text(encoding="utf-8"))
+    mix_by_cid = {c["cohort_id"]: c for c in mix_sum["cohorts"]}
+    assert mix_by_cid["BULK_COHORT"]["scientific_clearance"] == "cleared"
+    assert mix_by_cid["SCRNA_COHORT"]["scientific_clearance"] == "blocked_incompatible_compartment"

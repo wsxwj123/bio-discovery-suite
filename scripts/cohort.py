@@ -268,6 +268,13 @@ def _apply_sorting_audit_to_capabilities(
         )
 
 
+_CLEARANCE_SEVERITY: dict[str, int] = {
+    "cleared": 0,
+    "exploratory_only": 1,
+    "blocked_incompatible_compartment": 2,
+}
+
+
 def _derive_scientific_clearance(cell_sorting_audit: dict[str, Any]) -> str:
     """将单细胞分选腔室核查结果映射为明确的科研放行状态。"""
     status = str(cell_sorting_audit.get("recommendation_status") or "").strip().lower()
@@ -276,6 +283,15 @@ def _derive_scientific_clearance(cell_sorting_audit: dict[str, Any]) -> str:
     if status == "standard":
         return "cleared"
     return "exploratory_only"
+
+
+def _merge_scientific_clearance(*levels: str) -> str:
+    """综合多项质控维度，按最严格等级取交（blocked_incompatible_compartment > exploratory_only > cleared）。"""
+    best = "cleared"
+    for lvl in levels:
+        if _CLEARANCE_SEVERITY.get(lvl, 1) > _CLEARANCE_SEVERITY.get(best, 0):
+            best = lvl
+    return best
 
 
 def _compute_group_value_counts(series: pd.Series) -> dict[str, int]:
@@ -1302,16 +1318,27 @@ def cmd_screen(args: argparse.Namespace) -> int:
             for rec_item in recs
             for fn in ("cell_sorting", "sequencing_material", "sorting_evidence", "target_compartment")
         )
-        cohort_sorting_audit, cohort_sorting_warnings = _evaluate_cell_sorting_audit(
-            _first_nonempty("cell_sorting", getattr(args, "cell_sorting", "unknown")),
-            _first_nonempty("sequencing_material", getattr(args, "sequencing_material", "unknown")),
-            _first_nonempty("sorting_evidence", getattr(args, "sorting_evidence", "")),
-            _first_nonempty("target_compartment", getattr(args, "target_compartment", "any")),
-        )
-        if is_scrna_cohort or explicit_sorting_args or cohort_has_explicit_sorting:
+        sorting_applies_to_cohort = is_scrna_cohort or cohort_has_explicit_sorting
+        if sorting_applies_to_cohort:
+            cohort_sorting_audit, cohort_sorting_warnings = _evaluate_cell_sorting_audit(
+                _first_nonempty("cell_sorting", getattr(args, "cell_sorting", "unknown")),
+                _first_nonempty("sequencing_material", getattr(args, "sequencing_material", "unknown")),
+                _first_nonempty("sorting_evidence", getattr(args, "sorting_evidence", "")),
+                _first_nonempty("target_compartment", getattr(args, "target_compartment", "any")),
+            )
             for w in cohort_sorting_warnings:
                 if w not in merged_sorting_warnings:
                     merged_sorting_warnings.append(w)
+        else:
+            cohort_sorting_audit = {
+                "applicable": False,
+                "cell_sorting": "not_applicable",
+                "sequencing_material": "not_applicable",
+                "sorting_evidence": "",
+                "target_compartment": "any",
+                "compartment_compatible": None,
+                "recommendation_status": "not_applicable",
+            }
 
         has_any_outcome = False
         cohort_ambiguities: list[dict[str, Any]] = []
@@ -1455,12 +1482,13 @@ def cmd_screen(args: argparse.Namespace) -> int:
 
         unique_matrix_units = len(seen_hashes) if matrix_record_count > 0 else 0
         capabilities = _infer_capabilities(data_types, len(patients_set), has_any_outcome)
-        _apply_sorting_audit_to_capabilities(capabilities, cohort_sorting_audit)
+        if sorting_applies_to_cohort:
+            _apply_sorting_audit_to_capabilities(capabilities, cohort_sorting_audit)
         all_ambiguities.extend(cohort_ambiguities)
         cohort_record_type = "study_hit" if (study_hit_count > 0 and study_hit_count == len(recs)) else "sample"
         cohort_clearance = (
             _derive_scientific_clearance(cohort_sorting_audit)
-            if (is_scrna_cohort or explicit_sorting_args or cohort_has_explicit_sorting)
+            if sorting_applies_to_cohort
             else "cleared"
         )
 
@@ -3001,12 +3029,23 @@ def cmd_qc(args: argparse.Namespace) -> int:
                 existing_warnings.append(w)
         qc_body["warnings"] = existing_warnings
 
+    if "batch_completely_confounded" not in qc_body and group_col and batch_col:
+        if group_col in meta_df.columns and batch_col in meta_df.columns:
+            bc = _check_batch_confounding(meta_df, group_col, batch_col)
+            qc_body["batch_completely_confounded"] = bc
+            if bc:
+                existing_warnings = list(qc_body.get("warnings", []))
+                bc_warn = "检测到分组变量与批次变量完全重合，无法区分真实生物学差异与批次效应。"
+                if bc_warn not in existing_warnings:
+                    existing_warnings.append(bc_warn)
+                qc_body["warnings"] = existing_warnings
+
+    clearance_candidates: list[str] = ["cleared"]
     if purpose == "scrna" or explicit_sorting_args:
-        scientific_clearance = _derive_scientific_clearance(cell_sorting_audit)
-    elif qc_body.get("batch_completely_confounded"):
-        scientific_clearance = "exploratory_only"
-    else:
-        scientific_clearance = "cleared"
+        clearance_candidates.append(_derive_scientific_clearance(cell_sorting_audit))
+    if qc_body.get("batch_completely_confounded"):
+        clearance_candidates.append("exploratory_only")
+    scientific_clearance = _merge_scientific_clearance(*clearance_candidates)
 
     group_value_counts: dict[str, int] | None = None
     if group_col and group_col in meta_df.columns:
