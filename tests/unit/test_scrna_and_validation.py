@@ -2141,7 +2141,99 @@ def test_v030_validation_binary_high_vif_epv10_json_family_and_cox_global_status
     opp_row = mem_df[mem_df["gene"] == opp_gene].iloc[0]
     assert bool(opp_row["opposes_pathway_direction"]) is True
     run_meta = json.loads((out_bin / "run_meta.json").read_text("utf-8"))
-    assert run_meta["figures"][0]["audit"]["omitted_opposing_members"] == 1
+    fig_audit = run_meta["figures"][0]["audit"]
+    # 完整披露至 tables/member_gene_directions.csv 后：反向总数如实记录为 1，未披露省略数为 0（不再死锁 formal）
+    assert fig_audit["n_significant_opposing_members"] == 1
+    assert fig_audit["omitted_opposing_members"] == 0
+    assert fig_audit.get("member_directions_table") == "tables/member_gene_directions.csv"
+
+    # P0 #1 端到端回归：含显著反向成员基因的合法 validation 产物可通过 plotting --mode draft -> formal 签发，不再死锁
+    fig_id = run_meta["figures"][0]["id"]
+    run_id = run_meta["run_id"]
+    draft_spec = {
+        "project_title": "含反向成员基因完整披露的 Formal 签发验证",
+        "research_question": "检验完整披露 member_gene_directions.csv 后是否不再死锁 formal 门禁",
+        "verdict": "confirmed",
+        "verdict_summary": "主终点显著且全部成员基因方向已完整披露。",
+        "confirmed_findings": [{"title": "二分类显著正相关", "text": "显著正相关。", "figure_id": fig_id}],
+        "exploratory_clues": [],
+        "negative_results": [],
+        "limitations_and_confounders": ["含 1 个显著反向成员基因 OPP01，已在成员方向表完整披露。"],
+        "wetlab_priorities": ["核验 OPP01 反向调控机制。"],
+        "figure_notes": {fig_id: "二分类结局分布与 ROC 曲线。"},
+    }
+    draft_spec_path = tmp_path / "v030_opp_draft_spec.json"
+    draft_spec_path.write_text(json.dumps(draft_spec, ensure_ascii=False, indent=2), encoding="utf-8")
+    out_draft = tmp_path / "v030_opp_draft"
+    p_draft = _run_cli(
+        "plotting.py",
+        [
+            "report",
+            "--mode",
+            "draft",
+            "--runs",
+            str(out_bin / "run_meta.json"),
+            "--summary-spec",
+            str(draft_spec_path),
+            "--output-dir",
+            str(out_draft),
+            "--json",
+        ],
+    )
+    assert p_draft.returncode == 0, f"含反向成员 draft 失败: {p_draft.stdout} {p_draft.stderr}"
+    manifest = json.loads((out_draft / "draft_review_manifest.json").read_text("utf-8"))
+    chosen_b = dict(
+        next(
+            (b for b in manifest["fact_bindings"] if "univariate" in json.dumps(b).lower()),
+            manifest["fact_bindings"][0],
+        )
+    )
+    chosen_b["binding_id"] = "fb_opp_0"
+    chosen_b["finding_index"] = 0
+    chosen_b["finding_category"] = "confirmed"
+    chosen_b["claimed_significant"] = True
+    chosen_b["claimed_direction"] = "positive"
+
+    formal_spec = dict(draft_spec)
+    formal_spec["fact_bindings"] = [chosen_b]
+    formal_spec_path = tmp_path / "v030_opp_formal_spec.json"
+    formal_spec_path.write_text(json.dumps(formal_spec, ensure_ascii=False, indent=2), encoding="utf-8")
+    rt_path = tmp_path / "v030_opp_redteam.json"
+    rt_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "reviewer_isolated": True,
+                "status": "PASS",
+                "p0_open_count": 0,
+                "reviewed_runs": [run_id],
+                "reviewed_table_hashes": manifest["table_hashes"],
+                "checklist": {k: True for k in manifest["redteam_checklist_template"]},
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    out_formal = tmp_path / "v030_opp_formal"
+    p_formal = _run_cli(
+        "plotting.py",
+        [
+            "report",
+            "--mode",
+            "formal",
+            "--redteam-review",
+            str(rt_path),
+            "--runs",
+            str(out_bin / "run_meta.json"),
+            "--summary-spec",
+            str(formal_spec_path),
+            "--output-dir",
+            str(out_formal),
+            "--json",
+        ],
+    )
+    assert p_formal.returncode == 0, f"含已披露反向成员 formal 不得死锁: {p_formal.stdout} {p_formal.stderr}"
 
 
 def test_v030_singlecell_gsea_perm_fdr_label_and_member_directions(tmp_path: Path) -> None:
@@ -2165,9 +2257,16 @@ def test_v030_singlecell_gsea_perm_fdr_label_and_member_directions(tmp_path: Pat
     pw_df = sc_mod._run_offline_enrichment(de_df, gmt_path, seed=42, warnings_list=warns)
     assert "gsea_perm_fdr" in pw_df.columns
     if not pw_df.empty and (pw_df["method"] == "gseapy_prerank_offline").any():
-        fig_meta = sc_mod._plot_pathway_bubble(pw_df, "Fibroblast", tmp_path / "figs_gsea", omitted_opposing_members=1)
+        fig_meta = sc_mod._plot_pathway_bubble(
+            pw_df,
+            "Fibroblast",
+            tmp_path / "figs_gsea",
+            omitted_opposing_members=0,
+            n_significant_opposing_members=1,
+        )
         assert fig_meta["audit"]["plotted_color_categories"] == ["-log10(gsea_perm_fdr)"]
-        assert fig_meta["audit"]["omitted_opposing_members"] == 1
+        assert fig_meta["audit"]["n_significant_opposing_members"] == 1
+        assert fig_meta["audit"]["omitted_opposing_members"] == 0
 
     mem_df, n_sig_opp = sc_mod._compute_sc_member_gene_directions(
         de_df,
@@ -2179,6 +2278,107 @@ def test_v030_singlecell_gsea_perm_fdr_label_and_member_directions(tmp_path: Pat
     assert set(mem_df["gene"]) == {"G1", "G2", "G3", "G4", "OPP_G"}
     assert n_sig_opp == 1
     assert bool(mem_df.loc[mem_df["gene"] == "OPP_G", "opposes_pathway_direction"].iloc[0]) is True
+
+
+def test_v030_review_fixes_tiny_p_underdetermined_10x_non_rna_and_barcode_guards(
+    tmp_path: Path,
+) -> None:
+    """白盒回归：P1 #3 极小 P 值 BH、P1 #4 欠定矩阵与 0D/3D、P1 #5 纯非 RNA 10x、P1 #6 条形码冲突与首行 NaN 单患者、P2 路径归一化。"""
+    # P1 #3：极小 P 值（< 1e-15）相对容差匹配，绝不把 1e-20 与 5e-16 混淆
+    m_inc, q_inc = stats_core.family_bh_fdr(1e-20, 3, [1e-20, 5e-16, 0.5])
+    assert m_inc == 3
+    assert math.isclose(q_inc, 3e-20, rel_tol=1e-9, abs_tol=0.0)
+
+    # 未包含 1e-20 时追加当前 P 值并将总分母更新为 3，不误匹配 5e-16
+    m_add, q_add = stats_core.family_bh_fdr(1e-20, 2, [5e-16, 0.5])
+    assert m_add == 3
+    assert math.isclose(q_add, 3e-20, rel_tol=1e-9, abs_tol=0.0)
+
+    # 0.0 仅精确匹配 0.0，不匹配 1e-20
+    m_zero, q_zero = stats_core.family_bh_fdr(0.0, 2, [1e-20, 0.5])
+    assert m_zero == 3 and q_zero == 0.0
+
+    # P1 #4：欠定矩阵 (n=30, k=50) 与 0D/3D 输入均返回 (inf, inf) 且不崩溃
+    rng = np.random.default_rng(3040)
+    cond_u, vif_u = stats_core.compute_design_collinearity(rng.normal(size=(30, 50)), feature_idx=0)
+    assert math.isinf(cond_u) and math.isinf(vif_u)
+
+    cond_0d, vif_0d = stats_core.compute_design_collinearity(np.array(3.14), feature_idx=0)
+    assert math.isinf(cond_0d) and math.isinf(vif_0d)
+
+    cond_3d, vif_3d = stats_core.compute_design_collinearity(rng.normal(size=(4, 3, 2)), feature_idx=0)
+    assert math.isinf(cond_3d) and math.isinf(vif_3d)
+
+    # P1 #5：10x features.tsv.gz 全部为 Antibody Capture（无 Gene Expression）-> 20 / NO_GENE_EXPRESSION_FEATURES
+    adt_only_dir = tmp_path / "adt_only_10x"
+    adt_only_dir.mkdir(parents=True, exist_ok=True)
+    adt_mat = sparse.csc_matrix(np.array([[10, 12], [8, 9], [5, 7]], dtype=np.int32))
+    import gzip as _gzip
+    import io as _io
+
+    from scipy import io as _scipy_io
+
+    buf = _io.BytesIO()
+    _scipy_io.mmwrite(buf, adt_mat)
+    (adt_only_dir / "matrix.mtx.gz").write_bytes(_gzip.compress(buf.getvalue()))
+    (adt_only_dir / "features.tsv.gz").write_bytes(
+        _gzip.compress(
+            b"AB1\tADT_CD3\tAntibody Capture\n"
+            b"AB2\tADT_CD19\tAntibody Capture\n"
+            b"AB3\tADT_CD45\tAntibody Capture\n"
+        )
+    )
+    (adt_only_dir / "barcodes.tsv.gz").write_bytes(_gzip.compress(b"BC1-1\nBC2-1\n"))
+    with pytest.raises(sc_mod.SingleCellError) as exc_non_rna:
+        sc_mod._read_10x_dir_sparse(adt_only_dir, "M_ADT")
+    assert exc_non_rna.value.exit_code == 20
+    assert exc_non_rna.value.error_code == "NO_GENE_EXPRESSION_FEATURES"
+
+    # P1 #6a：单矩阵 metadata 中同条形码映射到冲突 patient_id -> 20 / CONFLICTING_MATRIX_PATIENT_ID
+    genes_bc = ["COL1A1", "DCN", "CD3D", "CD3E"]
+    counts_bc = rng.poisson(lam=10, size=(6, len(genes_bc))).astype(np.int32)
+    h5ad_bc = tmp_path / "single_bc_conflict.h5ad"
+    ad.AnnData(
+        X=counts_bc,
+        obs=pd.DataFrame(
+            {"orig_barcode": [f"CELL_{i}" for i in range(6)]},
+            index=[f"CELL_{i}" for i in range(6)],
+        ),
+        var=pd.DataFrame(index=genes_bc),
+    ).write_h5ad(h5ad_bc)
+    meta_bc_conflict = pd.DataFrame(
+        [
+            {"barcode": "CELL_0", "patient_id": "P_ONE"},
+            {"barcode": "CELL_0", "patient_id": "P_TWO"},
+            {"barcode": "CELL_1", "patient_id": "P_ONE"},
+        ]
+    )
+    with pytest.raises(sc_mod.SingleCellError) as exc_bc:
+        sc_mod._load_inputs_with_dedup(
+            h5ad_bc, meta_bc_conflict, "patient_id", None, None, None
+        )
+    assert exc_bc.value.exit_code == 20
+    assert exc_bc.value.error_code == "CONFLICTING_MATRIX_PATIENT_ID"
+
+    # P1 #6b：单患者回退跳过首行 NaN，正确取唯一非空患者；全空 metadata 返回 MISSING_PATIENT_MAPPING
+    meta_single_nan_first = pd.DataFrame([{"patient_id": np.nan}, {"patient_id": "P_ONLY"}])
+    loaded_single, _, _ = sc_mod._load_inputs_with_dedup(
+        h5ad_bc, meta_single_nan_first, "patient_id", None, None, None
+    )
+    assert set(loaded_single.obs["patient_id"].astype(str)) == {"P_ONLY"}
+
+    meta_all_nan = pd.DataFrame([{"patient_id": np.nan}, {"patient_id": ""}])
+    with pytest.raises(sc_mod.SingleCellError) as exc_all_nan:
+        sc_mod._load_inputs_with_dedup(
+            h5ad_bc, meta_all_nan, "patient_id", None, None, None
+        )
+    assert exc_all_nan.value.exit_code == 20
+    assert exc_all_nan.value.error_code == "MISSING_PATIENT_MAPPING"
+
+    # P2：normalize_path 跨平台归一化 Windows 反斜杠相对路径
+    norm_win_rel = sc_mod.normalize_path(r"sub\..\outside.h5ad", tmp_path / "manifest_dir")
+    assert norm_win_rel == (tmp_path / "manifest_dir" / "outside.h5ad").resolve()
+
 
 
 

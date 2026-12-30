@@ -1669,7 +1669,9 @@ def _load_family_pvalues(path: Path) -> list[float]:
 
     sep = "\t" if suffix in {".tsv", ".tab"} else ","
     try:
-        fam_df = pd.read_csv(path, sep=sep, dtype=str, keep_default_na=False)
+        fam_df = pd.read_csv(
+            path, sep=sep, dtype=str, keep_default_na=False, encoding="utf-8-sig"
+        )
     except Exception as exc:
         raise ValidationError(
             exit_code=EXIT_DATA,
@@ -1711,6 +1713,7 @@ def _apply_family_bh_fdr(
                 p_val,
                 family_size=family_size,
                 family_pvalues=[p_val, *external_pvalues],
+                includes_current=True,
             )
         else:
             m_n, q_v = family_bh_fdr(p_val, family_size=family_size, family_pvalues=None)
@@ -2840,18 +2843,36 @@ def _compute_member_gene_directions(
     pids_col = work[patient_col].astype(str)
     if endpoint_type == "continuous":
         v_col = _detect_col(work, value_col, (value_col,)) if value_col else None
-        assert v_col is not None
+        if v_col is None:
+            raise ValidationError(
+                exit_code=EXIT_DATA,
+                error_code="MISSING_OUTCOME_COLUMN",
+                reason=f"计算成员基因方向时找不到连续结局列 `{value_col}`。",
+                suggestion="请检查 `--value-col` 是否存在于临床元数据表中。",
+            )
         work["_outcome_y"] = pd.to_numeric(work[v_col], errors="coerce")
         valid_outcome = work["_outcome_y"].notna()
     elif endpoint_type == "binary":
         e_col = _detect_col(work, event_col, (event_col,)) if event_col else None
-        assert e_col is not None
+        if e_col is None:
+            raise ValidationError(
+                exit_code=EXIT_DATA,
+                error_code="MISSING_OUTCOME_COLUMN",
+                reason=f"计算成员基因方向时找不到二分类结局列 `{event_col}`。",
+                suggestion="请检查 `--event-col` 是否存在于临床元数据表中。",
+            )
         work["_outcome_y"] = _parse_binary_series(work[e_col], e_col, allow_missing=True)
         valid_outcome = work["_outcome_y"].notna()
     else:
         t_col = _detect_col(work, time_col, (time_col,)) if time_col else None
         e_col = _detect_col(work, event_col, (event_col,)) if event_col else None
-        assert t_col is not None and e_col is not None
+        if t_col is None or e_col is None:
+            raise ValidationError(
+                exit_code=EXIT_DATA,
+                error_code="MISSING_OUTCOME_COLUMN",
+                reason=f"计算成员基因方向时找不到生存结局列（time=`{time_col}`，event=`{event_col}`）。",
+                suggestion="请检查 `--time-col` 与 `--event-col` 是否存在于临床元数据表中。",
+            )
         work["_outcome_t"] = pd.to_numeric(work[t_col], errors="coerce")
         work["_outcome_e"] = _parse_binary_series(work[e_col], e_col, allow_missing=True)
         valid_outcome = work["_outcome_t"].notna() & (work["_outcome_t"] > 0) & work["_outcome_e"].notna()
@@ -2907,7 +2928,7 @@ def _compute_member_gene_directions(
                                 cph_g.fit(df_g, duration_col="_t", event_col="_e")
                             eff = float(cph_g.params_.loc["_g"])
                             pval = float(cph_g.summary.loc["_g", "p"])
-                            if math.isfinite(eff):
+                            if math.isfinite(eff) and math.isfinite(pval):
                                 break
                         except Exception:
                             continue
@@ -3180,8 +3201,6 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         primary_result=primary_result,
         log2_transformed=log2_transformed,
     )
-    if isinstance(fig_info.get("audit"), dict):
-        fig_info["audit"]["omitted_opposing_members"] = int(n_sig_opposing)
     if n_sig_opposing > 0:
         warnings_list.append(
             f"反向成员基因披露提醒：检测到 {n_sig_opposing} 个特征成员基因与通路主方向显著相反（p < 0.05），"
@@ -3210,7 +3229,16 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
     _write_csv(tables_dir / "gene_matching_summary.csv", match_df)
     _write_csv(tables_dir / "gene_mapping_audit.csv", gene_map_audit_df)
     _write_csv(tables_dir / "validation_results.csv", res_df)
-    _write_csv(tables_dir / "member_gene_directions.csv", member_dir_df)
+    member_dir_path = tables_dir / "member_gene_directions.csv"
+    _write_csv(member_dir_path, member_dir_df)
+    member_table_written = member_dir_path.is_file()
+    if isinstance(fig_info.get("audit"), dict):
+        fig_info["audit"]["n_significant_opposing_members"] = int(n_sig_opposing)
+        fig_info["audit"]["omitted_opposing_members"] = (
+            0 if member_table_written else int(n_sig_opposing)
+        )
+        if member_table_written:
+            fig_info["audit"]["member_directions_table"] = "tables/member_gene_directions.csv"
 
     all_tables = [
         "tables/patient_scores.csv",

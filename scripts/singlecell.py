@@ -331,7 +331,8 @@ def compute_content_sha256(path: Path) -> str:
 
 
 def normalize_path(raw_path: str, base_dir: Path | None = None) -> Path:
-    p = Path(str(raw_path).strip())
+    raw_norm = str(raw_path).strip().replace("\\", "/")
+    p = Path(raw_norm)
     if not p.is_absolute() and base_dir is not None:
         p = base_dir / p
     return Path(os.path.normpath(os.path.abspath(str(p))))
@@ -578,10 +579,10 @@ def _read_10x_dir_sparse(dir_path: Path, matrix_id: str) -> ad.AnnData:
             details={"matrix_id": matrix_id},
         )
 
-    # 若 features.tsv(.gz) 含第 3 列特征类型且存在 Gene Expression，自动仅保留 Gene Expression 行，过滤 Antibody Capture / CRISPR 等非表达特征
-    has_gene_expr_type = any(ft.lower() == "gene expression" for ft in raw_feat_types)
+    # 只要 features.tsv(.gz) 第 3 列存在任意非空特征类型标注，即仅保留 Gene Expression 行，纯非 RNA 矩阵返回 NO_GENE_EXPRESSION_FEATURES
+    has_any_feat_type = any(bool(ft) for ft in raw_feat_types)
     filtered_non_rna_ids: list[str] = []
-    if has_gene_expr_type:
+    if has_any_feat_type:
         keep_indices = [
             i for i, ft in enumerate(raw_feat_types) if ft.lower() == "gene expression"
         ]
@@ -595,7 +596,7 @@ def _read_10x_dir_sparse(dir_path: Path, matrix_id: str) -> ad.AnnData:
                 exit_code=EXIT_DATA,
                 error_code="NO_GENE_EXPRESSION_FEATURES",
                 reason=f"10x 目录 {dir_path.name} 过滤非表达特征后未保留任何 Gene Expression 基因行。",
-                suggestion="请检查 features.tsv(.gz) 第 3 列特征类型标注是否正确。",
+                suggestion="请检查 features.tsv(.gz) 第 3 列特征类型标注是否正确，并确认输入包含 Gene Expression 表达矩阵。",
                 details={"matrix_id": matrix_id},
             )
         if len(keep_indices) < len(raw_gene_names):
@@ -731,7 +732,7 @@ def _load_inputs_with_dedup(
                     reason="多矩阵清单中存在 `matrix_id`、`matrix_path` 或 `patient_id` 为空的行。",
                     suggestion="请补齐每行必填标识或删除空白行后重试。",
                 )
-            raw_path_obj = Path(raw_mp)
+            raw_path_obj = Path(raw_mp.replace("\\", "/"))
             norm_mp = normalize_path(raw_mp, input_path.parent)
             if not raw_path_obj.is_absolute():
                 manifest_root = _normalize_darwin_system_alias(
@@ -897,11 +898,29 @@ def _load_inputs_with_dedup(
                 bc_col = cand
                 break
         if bc_col and meta_patient_col:
-            bc_map = {
-                _clean_str(b): _clean_str(p)
-                for b, p in zip(meta_df[bc_col].tolist(), meta_df[meta_patient_col].tolist(), strict=True)
-                if _clean_str(b) and _clean_str(p)
-            }
+            bc_map: dict[str, str] = {}
+            for b_raw, p_raw in zip(
+                meta_df[bc_col].tolist(), meta_df[meta_patient_col].tolist(), strict=True
+            ):
+                bk = _clean_str(b_raw)
+                pk = _clean_str(p_raw)
+                if not bk or not pk:
+                    continue
+                if bk in bc_map and bc_map[bk] != pk:
+                    raise SingleCellError(
+                        exit_code=EXIT_DATA,
+                        error_code="CONFLICTING_MATRIX_PATIENT_ID",
+                        reason=(
+                            f"元数据中细胞条形码 `{bk}` 同时映射到多个互相冲突的患者编号，"
+                            "严禁静默覆盖。"
+                        ),
+                        suggestion=(
+                            "请在本地 metadata 表中核对并修正冲突条形码对应的唯一 `patient_id` 后重试"
+                            "（出于隐私隔离要求，终端报错不展示具体患者编号）。"
+                        ),
+                        details={"barcode": bk, "conflict_type": "barcode_patient_id"},
+                    )
+                bc_map[bk] = pk
             orig_bc = adata.obs.get("orig_barcode", pd.Series(adata.obs_names, index=adata.obs_names))
             mapped_pid = orig_bc.map(lambda x: bc_map.get(_clean_str(x), ""))
             keep_mask = mapped_pid.astype(str).str.len() > 0
@@ -935,15 +954,21 @@ def _load_inputs_with_dedup(
                 adata = adata[keep_mask.to_numpy()].copy()
                 mapped_pid = mapped_pid.loc[keep_mask]
             adata.obs[patient_col] = mapped_pid.astype(str).values
-        elif meta_patient_col and meta_df[meta_patient_col].nunique() == 1:
-            adata.obs[patient_col] = _clean_str(meta_df[meta_patient_col].iloc[0])
         else:
-            raise SingleCellError(
-                exit_code=EXIT_DATA,
-                error_code="MISSING_PATIENT_MAPPING",
-                reason=f"单矩阵输入中缺少患者编号列 `{patient_col}`，且无法从 metadata 自动按细胞条形码或样本编号映射。",
-                suggestion=f"请在 .h5ad 的 obs 中包含 `{patient_col}` 或 `sample_id` 列，或改用 `manifest_samples.csv` 清单传入各患者矩阵。",
+            valid_meta_pids = (
+                sorted({_clean_str(v) for v in meta_df[meta_patient_col].tolist() if _clean_str(v)})
+                if meta_patient_col
+                else []
             )
+            if len(valid_meta_pids) == 1:
+                adata.obs[patient_col] = valid_meta_pids[0]
+            else:
+                raise SingleCellError(
+                    exit_code=EXIT_DATA,
+                    error_code="MISSING_PATIENT_MAPPING",
+                    reason=f"单矩阵输入中缺少患者编号列 `{patient_col}`，且无法从 metadata 自动按细胞条形码、样本编号或唯一非空患者回填。",
+                    suggestion=f"请在 .h5ad 的 obs 中包含 `{patient_col}` 或 `sample_id` 列，或在 metadata 中提供有效非空患者编号映射后重试。",
+                )
     else:
         cleaned_existing_pid = adata.obs[patient_col].map(_clean_str)
         invalid_mask = (cleaned_existing_pid == "") | (cleaned_existing_pid.str.upper() == "P_UNKNOWN")
@@ -2283,7 +2308,9 @@ def _run_pseudobulk_de(
         selected_genes=selected_genes,
         target_celltype=target_celltype,
     )
-    _write_csv(tables_dir / "member_gene_directions.csv", mem_dir_df)
+    mem_dir_path = tables_dir / "member_gene_directions.csv"
+    _write_csv(mem_dir_path, mem_dir_df)
+    member_table_written = mem_dir_path.is_file()
     generated_tables.append("tables/member_gene_directions.csv")
 
     if pw_df is not None and not pw_df.empty:
@@ -2291,7 +2318,8 @@ def _run_pseudobulk_de(
             pw_df,
             target_celltype,
             figures_dir,
-            omitted_opposing_members=n_sig_opposing,
+            omitted_opposing_members=0 if member_table_written else n_sig_opposing,
+            n_significant_opposing_members=n_sig_opposing,
         )
         generated_figures.append(pw_fig)
 
@@ -2559,6 +2587,7 @@ def _plot_pathway_bubble(
     figures_dir: Path,
     *,
     omitted_opposing_members: int = 0,
+    n_significant_opposing_members: int | None = None,
 ) -> dict[str, Any]:
     apply_academic_style(font_size=10.0)
     top_pw = pw_df.head(12).iloc[::-1].copy()
@@ -2627,6 +2656,11 @@ def _plot_pathway_bubble(
             "plotted_color_categories": [fdr_axis_label],
             "legend_color_categories": [fdr_axis_label],
             "x_axis_units": [x_unit],
+            "n_significant_opposing_members": int(
+                n_significant_opposing_members
+                if n_significant_opposing_members is not None
+                else omitted_opposing_members
+            ),
             "omitted_opposing_members": int(omitted_opposing_members),
         },
     }
@@ -2879,8 +2913,14 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
     )
     if gmt_path is None and isinstance(pb_info.get("member_gene_directions_summary"), dict):
         n_sig_opp_sc = int(pb_info["member_gene_directions_summary"].get("n_significant_opposing_p005", 0))
+        member_table_written = (tables_dir / "member_gene_directions.csv").is_file()
         if isinstance(sig_fig.get("audit"), dict):
-            sig_fig["audit"]["omitted_opposing_members"] = n_sig_opp_sc
+            sig_fig["audit"]["n_significant_opposing_members"] = n_sig_opp_sc
+            sig_fig["audit"]["omitted_opposing_members"] = (
+                0 if member_table_written else n_sig_opp_sc
+            )
+            if member_table_written:
+                sig_fig["audit"]["member_directions_table"] = "tables/member_gene_directions.csv"
     all_tables.extend(pb_tables)
     all_figures.extend(pb_figures)
 
