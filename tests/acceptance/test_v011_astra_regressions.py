@@ -1475,7 +1475,7 @@ def test_r09_interpretation_manual_distinguishes_inconclusive_vs_negative_and_re
 
 
 def test_r10_pyproject_version_011() -> None:
-    """R10：核查 pyproject.toml 版本号已更新为 0.1.1。"""
+    """R10：核查 pyproject.toml 版本号已更新为 0.2.0。"""
     pyproject_path = REPO_ROOT / "pyproject.toml"
     assert pyproject_path.is_file(), "缺少 pyproject.toml"
     text = pyproject_path.read_text(encoding="utf-8")
@@ -1502,4 +1502,4 @@ def test_r10_pyproject_version_011() -> None:
                 if m:
                     version = m.group(1)
                     break
-    assert version == "0.1.1", f"pyproject.toml 中 project.version 应为 '0.1.1'，实际为 {version!r}"
+    assert version == "0.2.0", f"pyproject.toml 中 project.version 应为 '0.2.0'，实际为 {version!r}"
