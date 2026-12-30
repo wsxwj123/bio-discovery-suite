@@ -41,18 +41,21 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import statsmodels.api as sm
-from lifelines import CoxPHFitter, KaplanMeierFitter
-from lifelines.statistics import logrank_test, multivariate_logrank_test, proportional_hazard_test
 from scipy import stats
-from sklearn.metrics import roc_auc_score, roc_curve
-from statsmodels.stats.multitest import multipletests
 
-# 复用同目录 plotting.py 的统一学术风格、300 dpi+SVG 出图与脱敏辅助
+# 复用同目录 plotting.py 的统一学术风格、300 dpi+SVG 出图与脱敏辅助，以及 _stats_core 纯 numpy+scipy 统计核
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
+from _stats_core import (  # noqa: E402
+    approx_partial_spearman,
+    bh_fdr,
+    fit_logistic_analytic,
+    fit_ols_with_hc3,
+    ols_prediction_band,
+    roc_auc_and_curve,
+)
 from plotting import (  # noqa: E402
     ACADEMIC_PALETTE,
     EXIT_ARG,
@@ -218,6 +221,69 @@ def _is_stat_summary_row(series: pd.Series) -> pd.Series:
     return s.isin(GDC_STAT_ROWS) | s.str.startswith(HTSEQ_STAT_PREFIX)
 
 ENSEMBL_VERSION_RE = re.compile(r"^(ENS[A-Z]*\d+)\.\d+$", re.IGNORECASE)
+
+# 内置高危人类双义基因别名对（即使目标符号在矩阵中缺失，亦严禁将独立官方符号静默映射合并）
+AMBIGUOUS_HUMAN_ALIAS_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("PRG3", "AIFM2"),
+        ("PRG3", "FSP1"),
+        ("COX2", "PTGS2"),
+        ("COX1", "PTGS1"),
+        ("MT-CO2", "PTGS2"),
+        ("MT-CO1", "PTGS1"),
+        ("FSP1", "S100A4"),
+        ("FSP1", "AIFM2"),
+    }
+)
+
+# 合法技术探针 / 平台编号识别（芯片探针、Ensembl、RefSeq、Agilent、纯数字 Entrez ID 等）
+TECH_ID_RE = re.compile(
+    r"^(?:"
+    r"ILMN_\d+"
+    r"|ENS[A-Z]*\d+(?:\.\d+)?"
+    r"|NM_\d+(?:\.\d+)?|NR_\d+(?:\.\d+)?|XM_\d+(?:\.\d+)?|XR_\d+(?:\.\d+)?"
+    r"|A_\d+_P\d+"
+    r"|PROBE[_-]?\w+"
+    r"|P_[A-Za-z0-9_]+"
+    r"|\d+"
+    r"|.+(?:_[asx])?_at$"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def _import_lifelines() -> tuple[Any, Any, Any, Any, Any, Any]:
+    """仅在 time_to_event 终点时延迟导入 lifelines，缺失时返回退出码 2（OPTIONAL_DEPENDENCY_MISSING）。"""
+    try:
+        from lifelines import CoxPHFitter, KaplanMeierFitter
+        from lifelines.statistics import (
+            TimeTransformers,
+            logrank_test,
+            multivariate_logrank_test,
+            proportional_hazard_test,
+        )
+    except (ModuleNotFoundError, ImportError) as exc:
+        raise ValidationError(
+            exit_code=EXIT_ARG,
+            error_code="OPTIONAL_DEPENDENCY_MISSING",
+            reason=(
+                "运行时间-事件生存分析（`--endpoint-type time_to_event`）需要可选依赖包 `lifelines`，"
+                "但当前运行环境尚未安装该包。"
+            ),
+            suggestion=(
+                "请在当前 Python 环境中运行 `pip install lifelines` 安装生存分析依赖后重试；"
+                "若分析二分类或连续临床终点，可直接改用 `--endpoint-type binary` 或 `continuous`。"
+            ),
+            details={"missing_package": "lifelines", "endpoint_type": "time_to_event"},
+        ) from exc
+    return (
+        CoxPHFitter,
+        KaplanMeierFitter,
+        logrank_test,
+        multivariate_logrank_test,
+        proportional_hazard_test,
+        TimeTransformers,
+    )
 
 STAGE_COL_CANDIDATES: tuple[str, ...] = (
     "stage",
@@ -687,14 +753,22 @@ def _load_bulk_matrix(
 def _apply_gene_map_and_normalize_index(
     mat: pd.DataFrame,
     gene_map_path: Path | None,
-) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """剥离 Ensembl 版本号并可选应用 --gene-map 跨平台探针/ID 映射与多探针均值聚合。"""
+    warnings_list: list[str] | None = None,
+) -> tuple[pd.DataFrame, dict[str, Any], pd.DataFrame, dict[str, dict[str, Any]], dict[str, set[str]]]:
+    """剥离 Ensembl 版本号并安全应用 --gene-map（阻断一对多冲突、高危双义别名与目标已存在别名污染）。"""
     raw_ids = [str(g).strip() for g in mat.index]
     stripped_ids = [_strip_ensembl_version(g) for g in raw_ids]
     n_stripped = sum(1 for a, b in zip(raw_ids, stripped_ids, strict=True) if a != b)
 
+    orig_matrix_upper = {s.upper() for s in stripped_ids}
+    audit_rows: list[dict[str, Any]] = []
+    blocked_by_target: dict[str, set[str]] = {}
+    row_used_fallback: list[bool] = [False] * len(raw_ids)
     mapped_ids = list(stripped_ids)
     n_mapped_by_table = 0
+    n_ambiguous_blocked = 0
+    n_target_present_skipped = 0
+
     if gene_map_path is not None:
         _assert_safe_input_path(gene_map_path, "跨平台基因映射表")
         if not gene_map_path.is_file():
@@ -715,47 +789,177 @@ def _apply_gene_map_and_normalize_index(
             )
         col_lookup = {c.lower(): c for c in gm_df.columns}
         src_col = next(
-            (col_lookup[c] for c in ("probe", "probe_id", "ensembl", "ensembl_id", "source", "from", "id") if c in col_lookup),
+            (
+                col_lookup[c]
+                for c in (
+                    "source_id",
+                    "probe",
+                    "probe_id",
+                    "ensembl",
+                    "ensembl_id",
+                    "source",
+                    "from",
+                    "id",
+                )
+                if c in col_lookup
+            ),
             gm_df.columns[0],
         )
         remaining_cols = [c for c in gm_df.columns if c != src_col]
         rem_lookup = {c.lower(): c for c in remaining_cols}
         dst_col = next(
-            (rem_lookup[c] for c in ("symbol", "gene_symbol", "gene", "hgnc_symbol", "target", "to") if c in rem_lookup),
+            (
+                rem_lookup[c]
+                for c in ("gene_symbol", "symbol", "gene", "hgnc_symbol", "target", "to")
+                if c in rem_lookup
+            ),
             remaining_cols[0],
         )
 
+        # 1) 严格检测一对多冲突（同一源 ID 映射到多个不同目标基因符号 -> 直接拦截返回 20）
+        targets_by_norm_src: dict[str, set[str]] = {}
+        raw_src_label: dict[str, str] = {}
         lookup: dict[str, str] = {}
         for _, row in gm_df.iterrows():
             s = _clean_str(row.get(src_col))
             t = _clean_str(row.get(dst_col))
-            if s and t:
-                lookup[s] = t
-                lookup[_strip_ensembl_version(s)] = t
-                lookup[s.upper()] = t
-                lookup[_strip_ensembl_version(s).upper()] = t
+            if not s or not t:
+                continue
+            s_strip = _strip_ensembl_version(s)
+            norm_key = s_strip.upper()
+            targets_by_norm_src.setdefault(norm_key, set()).add(t.upper())
+            raw_src_label.setdefault(norm_key, s)
+            lookup[s] = t
+            lookup[s_strip] = t
+            lookup[s.upper()] = t
+            lookup[norm_key] = t
 
+        conflict_keys = sorted(k for k, tgts in targets_by_norm_src.items() if len(tgts) > 1)
+        if conflict_keys:
+            examples = [
+                f"{raw_src_label[k]} -> {'/'.join(sorted(targets_by_norm_src[k]))}"
+                for k in conflict_keys[:5]
+            ]
+            raise ValidationError(
+                exit_code=EXIT_DATA,
+                error_code="AMBIGUOUS_GENE_MAP",
+                reason=(
+                    f"跨平台基因映射表 `{gene_map_path.name}` 存在 {len(conflict_keys)} 个一对多冲突源 ID"
+                    f"（例如：{'; '.join(examples)}），严禁静默覆盖或取最后一行。"
+                ),
+                suggestion="请清理 `--gene-map` 中的一对多歧义条目，确保每个探针或源 ID 仅映射到唯一官方基因符号后重试。",
+                details={"n_conflicted_sources": len(conflict_keys), "examples": examples},
+            )
+
+        # 2) 按原矩阵逐行安全应用映射：阻断高危双义别名与目标已存在时的普通符号别名污染
         new_ids: list[str] = []
-        for orig, stripped in zip(raw_ids, stripped_ids, strict=True):
-            hit = lookup.get(orig) or lookup.get(stripped) or lookup.get(orig.upper()) or lookup.get(stripped.upper())
-            if hit:
+        for idx_i, (orig, stripped) in enumerate(zip(raw_ids, stripped_ids, strict=True)):
+            hit = (
+                lookup.get(orig)
+                or lookup.get(stripped)
+                or lookup.get(orig.upper())
+                or lookup.get(stripped.upper())
+            )
+            if not hit:
+                new_ids.append(stripped)
+                continue
+
+            orig_u = stripped.upper()
+            tgt_u = hit.upper()
+            is_tech = bool(TECH_ID_RE.match(orig) or TECH_ID_RE.match(stripped))
+            tgt_present = tgt_u in orig_matrix_upper
+
+            if (orig_u, tgt_u) in AMBIGUOUS_HUMAN_ALIAS_PAIRS:
+                new_ids.append(stripped)
+                n_ambiguous_blocked += 1
+                blocked_by_target.setdefault(tgt_u, set()).add("ambiguous_blocked")
+                audit_rows.append(
+                    {
+                        "source_id": orig,
+                        "target_symbol": hit,
+                        "is_technical_id": is_tech,
+                        "target_present_in_matrix": tgt_present,
+                        "status": "ambiguous_blocked",
+                        "note": f"高危双义人类基因别名（{orig} -> {hit}）已强制阻断，保留原符号",
+                    }
+                )
+                if warnings_list is not None:
+                    warnings_list.append(
+                        f"高危双义基因别名阻断提醒：已拦截 `{orig} -> {hit}` 的歧义映射（ambiguous_blocked），"
+                        "保留原基因符号，避免跨基因误合并污染。"
+                    )
+            elif (not is_tech) and (orig_u != tgt_u) and tgt_present:
+                new_ids.append(stripped)
+                n_target_present_skipped += 1
+                blocked_by_target.setdefault(tgt_u, set()).add("target_already_present_skipped")
+                audit_rows.append(
+                    {
+                        "source_id": orig,
+                        "target_symbol": hit,
+                        "is_technical_id": is_tech,
+                        "target_present_in_matrix": tgt_present,
+                        "status": "target_already_present_skipped",
+                        "note": f"目标官方符号 {hit} 已存在于原始表达矩阵中，跳过非探针别名 {orig}",
+                    }
+                )
+                if warnings_list is not None:
+                    warnings_list.append(
+                        f"别名合并防污染提醒：目标官方基因 `{hit}` 已存在于原始矩阵，已跳过非探针别名 `{orig} -> {hit}`（target_already_present_skipped）。"
+                    )
+            else:
                 new_ids.append(hit)
                 n_mapped_by_table += 1
-            else:
-                new_ids.append(stripped)
+                is_alias_fallback = (not is_tech) and (orig_u != tgt_u)
+                row_used_fallback[idx_i] = is_alias_fallback
+                audit_rows.append(
+                    {
+                        "source_id": orig,
+                        "target_symbol": hit,
+                        "is_technical_id": is_tech,
+                        "target_present_in_matrix": tgt_present,
+                        "status": "mapped_probe" if is_tech else ("mapped_identity" if orig_u == tgt_u else "mapped_alias"),
+                        "note": "合法技术探针/ID 映射" if is_tech else "唯一映射通过",
+                    }
+                )
         mapped_ids = new_ids
+
+    # 记录聚合前每个目标符号对应的原始行/探针溯源
+    provenance: dict[str, dict[str, Any]] = {}
+    for orig, final_g, fb in zip(raw_ids, mapped_ids, row_used_fallback, strict=True):
+        rec = provenance.setdefault(
+            final_g,
+            {"raw_symbols": [], "used_fallback": False, "raw_probe_count": 0},
+        )
+        rec["raw_symbols"].append(orig)
+        rec["raw_probe_count"] += 1
+        rec["used_fallback"] = bool(rec["used_fallback"] or fb)
 
     out = mat.copy()
     out.index = mapped_ids
     n_before_collapse = int(len(out))
     if out.index.duplicated().any():
         out = out.groupby(level=0).mean()
-    return out, {
+
+    audit_df = pd.DataFrame(
+        audit_rows,
+        columns=[
+            "source_id",
+            "target_symbol",
+            "is_technical_id",
+            "target_present_in_matrix",
+            "status",
+            "note",
+        ],
+    )
+    map_info = {
         "n_ensembl_versions_stripped": int(n_stripped),
         "n_mapped_via_gene_map": int(n_mapped_by_table),
+        "n_ambiguous_aliases_blocked": int(n_ambiguous_blocked),
+        "n_target_present_aliases_skipped": int(n_target_present_skipped),
         "n_probes_before_collapse": n_before_collapse,
         "n_unique_genes_after_collapse": int(len(out)),
     }
+    return out, map_info, audit_df, provenance, blocked_by_target
 
 
 def _match_signature_with_thresholds(
@@ -764,10 +968,14 @@ def _match_signature_with_thresholds(
     *,
     min_coverage: float,
     min_matched_genes: int,
+    gene_provenance: dict[str, dict[str, Any]] | None = None,
+    blocked_by_target: dict[str, set[str]] | None = None,
 ) -> tuple[pd.DataFrame, list[str], dict[str, Any], list[str]]:
     """执行跨平台基因匹配与覆盖率双门槛核查（<50% 预警，低于硬门槛返回 20）。"""
     exact_set = set(mat.index.astype(str))
     upper_map = {str(g).upper(): str(g) for g in mat.index}
+    prov_map = gene_provenance or {}
+    blocked_map = blocked_by_target or {}
 
     rows: list[dict[str, Any]] = []
     matched_matrix_genes: list[str] = []
@@ -787,6 +995,7 @@ def _match_signature_with_thresholds(
             method = "unmatched"
 
         is_valid_match = False
+        gene_std = float("nan")
         if hit:
             row_vals = pd.to_numeric(mat.loc[hit], errors="coerce").to_numpy(dtype=np.float64)
             finite_vals = row_vals[np.isfinite(row_vals)]
@@ -794,13 +1003,25 @@ def _match_signature_with_thresholds(
             if len(finite_vals) == 0:
                 method = "all_missing_excluded"
                 miss_rate = 1.0
-            elif float(np.nanstd(finite_vals)) <= 1e-12:
-                method = "constant_excluded"
             else:
-                is_valid_match = True
-                matched_matrix_genes.append(hit)
+                gene_std = float(np.nanstd(finite_vals))
+                if gene_std <= 1e-12:
+                    method = "constant_excluded"
+                else:
+                    is_valid_match = True
+                    matched_matrix_genes.append(hit)
         else:
             miss_rate = 1.0
+
+        prov = prov_map.get(hit, {}) if hit else {}
+        raw_syms = prov.get("raw_symbols") or ([hit] if hit else [])
+        raw_probe_count = int(prov.get("raw_probe_count", 1 if hit else 0)) if hit else 0
+        used_fallback = bool(
+            (method in {"case_insensitive", "ensembl_stripped"})
+            or bool(prov.get("used_fallback", False))
+        )
+        blocked_statuses = blocked_map.get(g_strip.upper()) or blocked_map.get(g.upper())
+        conflict_status = ";".join(sorted(blocked_statuses)) if blocked_statuses else "none"
 
         rows.append(
             {
@@ -809,6 +1030,12 @@ def _match_signature_with_thresholds(
                 "matched_matrix_gene": hit if is_valid_match else "",
                 "match_method": method,
                 "missing_rate": round(miss_rate, 4),
+                "matched_raw_symbol": ";".join(raw_syms) if hit else "",
+                "used_fallback": used_fallback,
+                "raw_probe_count": raw_probe_count,
+                "std": round(gene_std, 6) if math.isfinite(gene_std) else np.nan,
+                "usable": is_valid_match,
+                "conflict_status": conflict_status,
             }
         )
 
@@ -939,6 +1166,7 @@ def _align_patients_and_filter(
     stage_col: str | None,
     baseline_stage: str | None,
     exclude_baseline_event_col: str | None,
+    unit_col: str | None = None,
     outcome_cols: list[str] | None = None,
     warnings_list: list[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
@@ -1065,6 +1293,32 @@ def _align_patients_and_filter(
                 suggestion="请检查 `--exclude-baseline-event-col` 列编码是否准确。",
             )
 
+    # 解剖部位 / 侧别 / 纵向访视层级防混并门禁（显式传入 --unit-col 且同患者含多部位时直接拦截返回 20）
+    if unit_col:
+        real_unit_col = _detect_col(df, unit_col, (unit_col,))
+        assert real_unit_col is not None
+        per_pt_units = df.groupby(patient_col)[real_unit_col].apply(
+            lambda s: sorted({_clean_str(x).lower() for x in s if _clean_str(x)})
+        )
+        multi_unit_pts = per_pt_units[per_pt_units.map(len) > 1]
+        if not multi_unit_pts.empty:
+            raise ValidationError(
+                exit_code=EXIT_DATA,
+                error_code="MULTI_UNIT_PATIENT_COLLAPSE_BLOCKED",
+                reason=(
+                    f"检测到 {len(multi_unit_pts)} 例患者在解剖部位/访视列 `{real_unit_col}` 中同时包含多个不同单位样本"
+                    "（如左右眼/左右肺/脑区或纵向多次访视），严禁静默求平均折叠为单条患者记录。"
+                ),
+                suggestion=(
+                    f"请先按 `{real_unit_col}` 筛选单一解剖部位或单一访视时间点后再运行独立验证，"
+                    "或改用患者随机效应混合模型建模。"
+                ),
+                details={
+                    "unit_col": real_unit_col,
+                    "n_multi_unit_patients": int(len(multi_unit_pts)),
+                },
+            )
+
     # 按独立患者折叠（同病程多技术重复取表达均值；严格核查临床结局列是否存在非空冲突，首行空则回填唯一非空值）
     resolved_outcome_cols: list[str] = []
     for oc in outcome_cols or []:
@@ -1184,15 +1438,33 @@ def _compute_patient_scores(
     method: str,
     split_rule: str,
     seed: int,
+    expression_scale: str = "auto",
+    warnings_list: list[str] | None = None,
 ) -> tuple[pd.Series, pd.Series, bool]:
-    """计算每位独立患者的连续特征评分及预设分位分组（严禁穷举最佳切点）。"""
+    """计算每位独立患者的连续特征评分及预设分位分组（遵循显式 --expression-scale，严禁穷举最佳切点）。"""
     vals_all = pt_expr.values.astype(np.float64)
     finite_vals = vals_all[np.isfinite(vals_all)]
     log2_transformed = False
     work_expr = pt_expr.copy()
-    if finite_vals.size > 0 and float(np.nanmin(finite_vals)) >= 0.0 and float(np.nanmax(finite_vals)) > 100.0:
+
+    scale_mode = (expression_scale or "auto").strip().lower()
+    if scale_mode == "linear":
         work_expr = np.log2(work_expr.clip(lower=0.0) + 1.0)
         log2_transformed = True
+    elif scale_mode == "log2":
+        log2_transformed = False
+    elif scale_mode == "unknown":
+        # 未知尺度严禁隐式自动 log2(x+1) 转换，并显式记录 scale_unknown 告警
+        log2_transformed = False
+        if warnings_list is not None:
+            warnings_list.append(
+                "表达尺度未声明提醒（scale_unknown）：当前 `--expression-scale unknown`，"
+                "已禁止隐式自动 log2(x+1) 转换，请勿将特征差异解读为精确倍数变化，建议核实平台尺度后显式声明 `log2` 或 `linear`。"
+            )
+    else:
+        if finite_vals.size > 0 and float(np.nanmin(finite_vals)) >= 0.0 and float(np.nanmax(finite_vals)) > 100.0:
+            work_expr = np.log2(work_expr.clip(lower=0.0) + 1.0)
+            log2_transformed = True
 
     if method == "ssgsea":
         try:
@@ -1293,21 +1565,173 @@ def _prepare_covariates(
     return cov_df[valid_cols], valid_cols
 
 
-def _apply_separate_bh_fdr(res_df: pd.DataFrame) -> pd.DataFrame:
+def _apply_separate_bh_fdr(
+    res_df: pd.DataFrame,
+    *,
+    p_col: str = "p_value",
+    fdr_col: str = "bh_fdr",
+) -> pd.DataFrame:
     """将单因素主模型族与多因素校正模型族分别独立做 BH-FDR，严禁把嵌套模型混入同一多重检验族。"""
     out = res_df.copy()
+    if p_col not in out.columns:
+        return out
     uni_mask = out["model"].astype(str).str.startswith("univariate_")
     mv_mask = out["model"].astype(str).str.startswith("multivariate_")
     other_mask = ~(uni_mask | mv_mask)
     for mask in (uni_mask, mv_mask, other_mask):
         if mask.any():
-            pvals = pd.to_numeric(out.loc[mask, "p_value"], errors="coerce").values
-            valid = np.isfinite(pvals)
-            adj = np.full(len(pvals), np.nan, dtype=np.float64)
-            if valid.any():
-                adj[valid] = multipletests(pvals[valid], method="fdr_bh")[1]
-            out.loc[mask, "bh_fdr"] = adj
+            pvals = pd.to_numeric(out.loc[mask, p_col], errors="coerce").to_numpy(dtype=np.float64)
+            out.loc[mask, fdr_col] = bh_fdr(pvals)
     return out
+
+
+def _fit_cox_with_audit(
+    df: pd.DataFrame,
+    *,
+    duration_col: str,
+    event_col: str,
+    model_label: str,
+    CoxPHFitter: Any,
+    warnings_list: list[str],
+) -> tuple[Any, float, bool]:
+    """捕获收敛警告拟合 CoxPH，仅在数值奇异/不收敛时按规回退 penalizer 并显式留痕告警。"""
+    cph = None
+    penalizer_used = 0.0
+    cox_converged = False
+    fallback_trigger_reason = ""
+
+    for pen in (0.0, 1e-3, 1e-2, 0.1):
+        try:
+            candidate = CoxPHFitter(penalizer=pen) if pen > 0.0 else CoxPHFitter()
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                candidate.fit(df, duration_col=duration_col, event_col=event_col)
+
+            conv_warn_msgs = [
+                str(w.message)
+                for w in caught
+                if "convergence" in w.category.__name__.lower()
+                or any(
+                    tok in str(w.message).lower()
+                    for tok in ("converg", "collinear", "singular", "delta", "invert", "matrix")
+                )
+            ]
+            params_arr = candidate.params_.to_numpy(dtype=np.float64)
+            se_arr = candidate.standard_errors_.to_numpy(dtype=np.float64)
+            finite_ok = bool(
+                np.all(np.isfinite(params_arr))
+                and np.all(np.isfinite(se_arr))
+                and np.all(se_arr > 0.0)
+                and float(np.max(np.abs(params_arr))) < 25.0
+            )
+            if finite_ok and not conv_warn_msgs:
+                cph = candidate
+                penalizer_used = float(pen)
+                cox_converged = True
+                break
+            cph = candidate
+            penalizer_used = float(pen)
+            cox_converged = False
+            if pen == 0.0:
+                fallback_trigger_reason = (
+                    conv_warn_msgs[0][:160] if conv_warn_msgs else "参数或标准误发散/奇异"
+                )
+        except Exception as exc:
+            if pen == 0.0:
+                fallback_trigger_reason = f"{type(exc).__name__}: {str(exc)[:140]}"
+            continue
+
+    if cph is None:
+        raise ValidationError(
+            exit_code=EXIT_DATA,
+            error_code="COX_FIT_FAILED",
+            reason=f"{model_label} 在多次惩罚回退后仍无法拟合，可能存在严重共线或完全分离。",
+            suggestion="请检查协变量是否存在完全共线或零事件分层后重试。",
+            details={"model": model_label},
+        )
+
+    if penalizer_used > 0.0:
+        warnings_list.append(
+            f"Cox 惩罚回退降级提醒：{model_label} 无惩罚拟合触发数值异常（{fallback_trigger_reason or '共线性/奇异矩阵'}），"
+            f"已回退 L2 惩罚拟合（penalizer={penalizer_used}，cox_converged={cox_converged}），请谨慎解读效应量与置信区间。"
+        )
+    elif not cox_converged:
+        warnings_list.append(
+            f"Cox 收敛告警：{model_label} 拟合期间出现收敛提示，请复核事件数、共线性与随访分布。"
+        )
+    return cph, penalizer_used, cox_converged
+
+
+def _compute_cox_ph_diagnostics(
+    cph: Any,
+    df: pd.DataFrame,
+    *,
+    proportional_hazard_test: Any,
+    TimeTransformers: Any,
+) -> dict[str, Any]:
+    """计算逐项 Schoenfeld PH 检验、ph_status 分类与真实 Grambsch-Therneau 联合得分全局检验 P 值。"""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ph_res = proportional_hazard_test(cph, df, time_transform="rank")
+
+    p_series = pd.to_numeric(ph_res.summary["p"], errors="coerce")
+    valid_ps = p_series.dropna().to_numpy(dtype=np.float64)
+    ph_min_term_p = float(np.min(valid_ps)) if valid_ps.size > 0 else float("nan")
+
+    feat_p = (
+        float(p_series.loc["signature_score"])
+        if "signature_score" in p_series.index and pd.notna(p_series.loc["signature_score"])
+        else float("nan")
+    )
+    cov_ps = [
+        float(v)
+        for k, v in p_series.items()
+        if str(k) != "signature_score" and pd.notna(v) and math.isfinite(float(v))
+    ]
+    feat_viol = bool(math.isfinite(feat_p) and feat_p < 0.05)
+    cov_viol = bool(any(p < 0.05 for p in cov_ps))
+    if feat_viol and cov_viol:
+        ph_status = "violated_both"
+    elif feat_viol:
+        ph_status = "violated_feat"
+    elif cov_viol:
+        ph_status = "violated_cov"
+    else:
+        ph_status = "ok"
+    ph_violated = bool(feat_viol or cov_viol)
+
+    # 真实 Grambsch-Therneau 联合得分全局 PH 检验：T_global = u^T (d * V)^(-1) u / sum((g - g_bar)^2) ~ chi2(df)
+    ph_global_p = float("nan")
+    try:
+        param_names = list(cph.params_.index)
+        scaled_resids = cph.compute_residuals(df, kind="scaled_schoenfeld")
+        R_scaled = scaled_resids[param_names].to_numpy(dtype=np.float64)
+        rank_fn = TimeTransformers().get("rank")
+        times = rank_fn(cph.durations, cph.event_observed, cph.weights)[cph.event_observed.values]
+        g = np.asarray(times, dtype=np.float64)
+        g_c = g - float(np.mean(g))
+        denom = float(np.dot(g_c, g_c))
+        d_events = float(cph.event_observed.sum())
+        V = cph.variance_matrix_.loc[param_names, param_names].to_numpy(dtype=np.float64)
+        if denom > 1e-15 and d_events > 0.0 and R_scaled.shape[0] == g_c.size:
+            u = g_c @ R_scaled
+            cov_mat = d_events * V
+            df_global = int(np.linalg.matrix_rank(cov_mat))
+            if df_global > 0:
+                cov_pinv = np.linalg.pinv(cov_mat)
+                t_global = float((u @ cov_pinv @ u) / denom)
+                if math.isfinite(t_global):
+                    ph_global_p = float(stats.chi2.sf(max(t_global, 0.0), df=df_global))
+    except Exception:
+        ph_global_p = float("nan")
+
+    return {
+        "ph_pvalue": round(ph_min_term_p, 4) if math.isfinite(ph_min_term_p) else np.nan,
+        "ph_violated": ph_violated,
+        "ph_min_term_p": ph_min_term_p,
+        "ph_global_p": ph_global_p,
+        "ph_status": ph_status,
+    }
 
 
 def _run_time_to_event(
@@ -1320,8 +1744,17 @@ def _run_time_to_event(
     split_rule: str,
     figures_dir: Path,
     warnings_list: list[str],
-) -> tuple[pd.DataFrame, dict[str, Any], dict[str, str], dict[str, int]]:
-    """时间-事件结局：允许 0 删失全事件队列，单因素 Cox + Schoenfeld PH + EPV>=10 多因素 + KM 图。"""
+) -> tuple[pd.DataFrame, dict[str, Any], dict[str, Any], dict[str, int]]:
+    """时间-事件结局：延迟导入 lifelines，单因素/多因素 Cox + 真全局 PH 检验 + 惩罚留痕 + KM 图。"""
+    (
+        CoxPHFitter,
+        KaplanMeierFitter,
+        logrank_test,
+        multivariate_logrank_test,
+        proportional_hazard_test,
+        TimeTransformers,
+    ) = _import_lifelines()
+
     t_col = _detect_col(pt_df, time_col, (time_col,))
     e_col = _detect_col(pt_df, event_col, (event_col,))
     assert t_col is not None and e_col is not None
@@ -1357,18 +1790,21 @@ def _run_time_to_event(
 
     # 1) 单因素连续评分 Cox（支持全事件 0 删失正常拟合）
     uni_df = work[["_time", "_event", "signature_score"]].copy()
-    cph_uni = CoxPHFitter()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        try:
-            cph_uni.fit(uni_df, duration_col="_time", event_col="_event")
-        except Exception:
-            cph_uni = CoxPHFitter(penalizer=1e-4)
-            cph_uni.fit(uni_df, duration_col="_time", event_col="_event")
-
+    cph_uni, pen_uni, conv_uni = _fit_cox_with_audit(
+        uni_df,
+        duration_col="_time",
+        event_col="_event",
+        model_label="单因素 Cox 回归",
+        CoxPHFitter=CoxPHFitter,
+        warnings_list=warnings_list,
+    )
     s_uni = cph_uni.summary.loc["signature_score"]
-    ph_res = proportional_hazard_test(cph_uni, uni_df, time_transform="rank")
-    ph_p = float(ph_res.summary.loc["signature_score", "p"]) if "signature_score" in ph_res.summary.index else float(ph_res.summary["p"].min())
+    ph_uni = _compute_cox_ph_diagnostics(
+        cph_uni,
+        uni_df,
+        proportional_hazard_test=proportional_hazard_test,
+        TimeTransformers=TimeTransformers,
+    )
 
     rows: list[dict[str, Any]] = [
         {
@@ -1383,8 +1819,13 @@ def _run_time_to_event(
             "ci_upper": round(float(s_uni["exp(coef) upper 95%"]), 4),
             "p_value": float(s_uni["p"]),
             "bh_fdr": np.nan,
-            "ph_pvalue": round(ph_p, 4),
-            "ph_violated": bool(ph_p < 0.05),
+            "ph_pvalue": ph_uni["ph_pvalue"],
+            "ph_violated": ph_uni["ph_violated"],
+            "ph_min_term_p": ph_uni["ph_min_term_p"],
+            "ph_global_p": ph_uni["ph_global_p"],
+            "ph_status": ph_uni["ph_status"],
+            "penalizer_used": pen_uni,
+            "cox_converged": conv_uni,
             "concordance_index": round(float(cph_uni.concordance_index_), 4),
             "covariates_adjusted": "",
         }
@@ -1410,17 +1851,27 @@ def _run_time_to_event(
         mv_status["n_predictors"] = n_predictors
 
         if epv >= 10.0 and len(cov_cols) > 0:
-            cph_mv = CoxPHFitter()
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                try:
-                    cph_mv.fit(mv_data, duration_col="_time", event_col="_event")
-                except Exception:
-                    cph_mv = CoxPHFitter(penalizer=1e-3)
-                    cph_mv.fit(mv_data, duration_col="_time", event_col="_event")
+            cph_mv, pen_mv, conv_mv = _fit_cox_with_audit(
+                mv_data,
+                duration_col="_time",
+                event_col="_event",
+                model_label="多因素 Cox 回归",
+                CoxPHFitter=CoxPHFitter,
+                warnings_list=warnings_list,
+            )
             s_mv = cph_mv.summary.loc["signature_score"]
-            ph_mv = proportional_hazard_test(cph_mv, mv_data, time_transform="rank")
-            ph_mv_p = float(ph_mv.summary.loc["signature_score", "p"]) if "signature_score" in ph_mv.summary.index else float(ph_mv.summary["p"].min())
+            ph_mv = _compute_cox_ph_diagnostics(
+                cph_mv,
+                mv_data,
+                proportional_hazard_test=proportional_hazard_test,
+                TimeTransformers=TimeTransformers,
+            )
+            if ph_mv["ph_status"] != "ok":
+                warnings_list.append(
+                    f"比例风险假设违背提醒：多因素 Cox 检验状态为 `{ph_mv['ph_status']}`"
+                    f"（ph_min_term_p={ph_mv['ph_min_term_p']:.4g}，ph_global_p={ph_mv['ph_global_p']:.4g}），"
+                    "请谨慎解读恒定 HR 假设或改用分层/时变模型复核。"
+                )
             rows.append(
                 {
                     "endpoint": endpoint_name,
@@ -1434,8 +1885,13 @@ def _run_time_to_event(
                     "ci_upper": round(float(s_mv["exp(coef) upper 95%"]), 4),
                     "p_value": float(s_mv["p"]),
                     "bh_fdr": np.nan,
-                    "ph_pvalue": round(ph_mv_p, 4),
-                    "ph_violated": bool(ph_mv_p < 0.05),
+                    "ph_pvalue": ph_mv["ph_pvalue"],
+                    "ph_violated": ph_mv["ph_violated"],
+                    "ph_min_term_p": ph_mv["ph_min_term_p"],
+                    "ph_global_p": ph_mv["ph_global_p"],
+                    "ph_status": ph_mv["ph_status"],
+                    "penalizer_used": pen_mv,
+                    "cox_converged": conv_mv,
                     "concordance_index": round(float(cph_mv.concordance_index_), 4),
                     "covariates_adjusted": ",".join(cov_cols),
                 }
@@ -1453,7 +1909,16 @@ def _run_time_to_event(
     res_df = _apply_separate_bh_fdr(pd.DataFrame(rows))
 
     # 3) 预设分位 KM 曲线图
-    fig_info = _plot_km_curve(work, res_df.iloc[0], endpoint_name, split_rule, figures_dir)
+    fig_info = _plot_km_curve(
+        work,
+        res_df.iloc[0],
+        endpoint_name,
+        split_rule,
+        figures_dir,
+        KaplanMeierFitter=KaplanMeierFitter,
+        logrank_test=logrank_test,
+        multivariate_logrank_test=multivariate_logrank_test,
+    )
     outcome_attrition = {
         "non_positive_time_dropped": n_non_positive_time,
         "outcome_missing_dropped": n_missing_outcome,
@@ -1476,74 +1941,44 @@ def _format_ratio(val: float) -> float:
 def _fit_logistic_robust(
     y: np.ndarray, x_df: pd.DataFrame
 ) -> dict[str, Any]:
-    """拟合连续逻辑回归并提取 signature_score 的 OR、95% CI、原始 log_or/log_ci、裁剪标记、P 值与模型预测概率。"""
-    X = sm.add_constant(x_df, has_constant="add")
-    score_std = float(np.nanstd(x_df["signature_score"].to_numpy(dtype=np.float64)))
-    scale_ref = score_std if score_std > 1e-12 else 1.0
-    used_l2_fallback = False
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        try:
-            model = sm.Logit(y, X).fit(disp=False, maxiter=200)
-            converged = bool(getattr(model, "mle_retvals", {}).get("converged", True))
-            beta = float(model.params["signature_score"])
-            se = float(model.bse["signature_score"])
-            pval = float(model.pvalues["signature_score"])
-            # 在标准化尺度上检查参数是否真正发生完全分离发散，避免误杀小尺度特征的正常 MLE
-            if not (converged and math.isfinite(beta) and math.isfinite(se) and se > 0 and (se * scale_ref) < 50.0):
-                raise ValueError("unstable_logit_se")
-            ci_row = model.conf_int().loc["signature_score"]
-            ci_lo_log = float(ci_row.iloc[0])
-            ci_hi_log = float(ci_row.iloc[1])
-            pred_probs = np.asarray(model.predict(X), dtype=np.float64)
-        except Exception:
-            # 轻量 L2 惩罚极大似然兜底（防完全分离时系数发散）
-            from scipy.optimize import minimize
+    """拟合连续逻辑回归（纯 numpy+scipy 解析导数/LP 分离检测/完整 J Sigma J^T 协方差反算）。"""
+    fit = fit_logistic_analytic(y, x_df, score_col="signature_score", l2_lambda=0.05)
+    beta = float(fit["beta"])
+    ci_lo_log = float(fit["log_ci_lower"])
+    ci_hi_log = float(fit["log_ci_upper"])
 
-            used_l2_fallback = True
-            x_mat = X.values.astype(np.float64)
-            y_vec = y.astype(np.float64)
-            lam = 0.05
-
-            def _neg_ll(w: np.ndarray) -> float:
-                z = np.clip(x_mat @ w, -30.0, 30.0)
-                ll = np.sum(y_vec * z - np.log1p(np.exp(z)))
-                reg = 0.5 * lam * float(np.sum(w[1:] ** 2))
-                return -float(ll) + reg
-
-            opt = minimize(_neg_ll, np.zeros(x_mat.shape[1]), method="BFGS")
-            w = opt.x
-            pred_probs = 1.0 / (1.0 + np.exp(-np.clip(x_mat @ w, -30.0, 30.0)))
-            w_diag = np.maximum(pred_probs * (1.0 - pred_probs), 1e-6)
-            hess = (x_mat.T * w_diag) @ x_mat + np.diag([0.0] + [lam] * (x_mat.shape[1] - 1))
-            cov = np.linalg.pinv(hess)
-            score_pos = list(X.columns).index("signature_score")
-            beta = float(w[score_pos])
-            se = float(math.sqrt(max(cov[score_pos, score_pos], 1e-8)))
-            z_stat = beta / se
-            pval = float(2.0 * stats.norm.sf(abs(z_stat)))
-            ci_lo_log = beta - 1.96 * se
-            ci_hi_log = beta + 1.96 * se
-
-    # R01：先在原始 log-odds 尺度完成 CI 计算，保留原始 log_or/log_ci，再防溢出裁剪取 exp 保证单调不穿 1
+    # 先在原始 log-odds 尺度完成 CI 计算，保留原始 log_or/log_ci，再防溢出裁剪取 exp 保证单调不穿 1
     clip_bound = 20.0
-    or_clipped = bool(
-        abs(beta) > clip_bound or abs(ci_lo_log) > clip_bound or abs(ci_hi_log) > clip_bound
-    )
-    or_val = _format_ratio(float(math.exp(float(np.clip(beta, -clip_bound, clip_bound)))))
-    ci_lo = _format_ratio(float(math.exp(float(np.clip(ci_lo_log, -clip_bound, clip_bound)))))
-    ci_hi = _format_ratio(float(math.exp(float(np.clip(ci_hi_log, -clip_bound, clip_bound)))))
+    if math.isfinite(beta) and math.isfinite(ci_lo_log) and math.isfinite(ci_hi_log):
+        or_clipped = bool(
+            abs(beta) > clip_bound or abs(ci_lo_log) > clip_bound or abs(ci_hi_log) > clip_bound
+        )
+        or_val = _format_ratio(float(math.exp(float(np.clip(beta, -clip_bound, clip_bound)))))
+        ci_lo = _format_ratio(float(math.exp(float(np.clip(ci_lo_log, -clip_bound, clip_bound)))))
+        ci_hi = _format_ratio(float(math.exp(float(np.clip(ci_hi_log, -clip_bound, clip_bound)))))
+    else:
+        or_clipped = False
+        or_val = float("nan")
+        ci_lo = float("nan")
+        ci_hi = float("nan")
+
     return {
         "or": or_val,
         "ci_lower": ci_lo,
         "ci_upper": ci_hi,
-        "log_or": round(beta, 6),
-        "log_ci_lower": round(ci_lo_log, 6),
-        "log_ci_upper": round(ci_hi_log, 6),
+        "log_or": round(beta, 6) if math.isfinite(beta) else float("nan"),
+        "log_ci_lower": round(ci_lo_log, 6) if math.isfinite(ci_lo_log) else float("nan"),
+        "log_ci_upper": round(ci_hi_log, 6) if math.isfinite(ci_hi_log) else float("nan"),
         "or_clipped": or_clipped,
-        "p_value": float(pval),
-        "pred_probs": pred_probs,
-        "used_l2_fallback": used_l2_fallback,
+        "p_value": float(fit["p_value"]),
+        "pred_probs": fit["pred_probs"],
+        "converged": bool(fit["converged"]),
+        "grad_inf_norm": float(fit["grad_inf_norm"]),
+        "hessian_cond": float(fit["hessian_cond"]),
+        "separation_detected": bool(fit["separation_detected"]),
+        "used_l2_fallback": bool(fit["used_l2_fallback"]),
+        "penalizer_used": float(fit["penalizer_used"]),
+        "inference_note": str(fit["inference_note"]),
     }
 
 
@@ -1566,8 +2001,8 @@ def _run_binary(
     covariates: list[str],
     figures_dir: Path,
     warnings_list: list[str],
-) -> tuple[pd.DataFrame, dict[str, Any], dict[str, str], dict[str, int]]:
-    """二分类结局：逻辑回归（OR/95% CI/BH-FDR/ROC-AUC）+ 少数类 EPV>=10 降级，严禁运行 Cox。"""
+) -> tuple[pd.DataFrame, dict[str, Any], dict[str, Any], dict[str, int]]:
+    """二分类结局：纯 numpy+scipy 解析逻辑回归（OR/95% CI/BH-FDR/ROC-AUC/分离检测）+ EPV>=10 降级。"""
     e_col = _detect_col(pt_df, event_col, (event_col,))
     assert e_col is not None
 
@@ -1594,12 +2029,14 @@ def _run_binary(
     fit_u = _fit_logistic_robust(y_arr, work[["signature_score"]])
     if fit_u["used_l2_fallback"]:
         warnings_list.append(
-            "逻辑回归稳健回退提醒：单因素逻辑回归检测到完全分离或海森矩阵奇异，"
-            "已自动改用轻量 L2 惩罚极大似然估计（lambda=0.05）以避免 OR 系数发散，解读宽置信区间时请保持谨慎。"
+            f"逻辑回归稳健回退提醒：单因素逻辑回归检测到完全/准完全分离或海森矩阵病态"
+            f"（separation_detected={fit_u['separation_detected']}），已自动改用标准化 L2 惩罚极大似然估计"
+            f"（penalizer={fit_u['penalizer_used']}，不惩罚截距）以避免 OR 系数发散，解读宽置信区间时请保持谨慎。"
         )
     pred_u = fit_u["pred_probs"]
-    auc_u = float(roc_auc_score(y_arr, pred_u))
-    raw_auc_u = float(roc_auc_score(y_arr, work["signature_score"].values))
+    pt_df.loc[work.index, "pred_prob"] = pred_u
+    auc_u, fpr_u, tpr_u, _ = roc_auc_and_curve(y_arr, pred_u)
+    raw_auc_u, _, _, _ = roc_auc_and_curve(y_arr, work["signature_score"].values)
 
     rows: list[dict[str, Any]] = [
         {
@@ -1618,8 +2055,15 @@ def _run_binary(
             "or_clipped": fit_u["or_clipped"],
             "p_value": fit_u["p_value"],
             "bh_fdr": np.nan,
-            "roc_auc": round(auc_u, 4),
-            "raw_score_auc": round(raw_auc_u, 4),
+            "roc_auc": round(auc_u, 4) if math.isfinite(auc_u) else np.nan,
+            "raw_score_auc": round(raw_auc_u, 4) if math.isfinite(raw_auc_u) else np.nan,
+            "converged": fit_u["converged"],
+            "grad_inf_norm": fit_u["grad_inf_norm"],
+            "hessian_cond": fit_u["hessian_cond"],
+            "separation_detected": fit_u["separation_detected"],
+            "used_l2_fallback": fit_u["used_l2_fallback"],
+            "penalizer_used": fit_u["penalizer_used"],
+            "inference_note": fit_u["inference_note"],
             "covariates_adjusted": "",
         }
     ]
@@ -1647,9 +2091,12 @@ def _run_binary(
             fit_m = _fit_logistic_robust(y_mv, mv_data[["signature_score", *cov_cols]])
             if fit_m["used_l2_fallback"]:
                 warnings_list.append(
-                    "逻辑回归稳健回退提醒：多因素逻辑回归检测到完全分离或海森矩阵奇异，"
-                    "已自动改用轻量 L2 惩罚极大似然估计（lambda=0.05）以避免 OR 系数发散。"
+                    f"逻辑回归稳健回退提醒：多因素逻辑回归检测到完全/准完全分离或海森矩阵病态"
+                    f"（separation_detected={fit_m['separation_detected']}），已自动改用标准化 L2 惩罚极大似然估计"
+                    f"（penalizer={fit_m['penalizer_used']}，不惩罚截距）。"
                 )
+            auc_m, _, _, _ = roc_auc_and_curve(y_mv, fit_m["pred_probs"])
+            raw_auc_m, _, _, _ = roc_auc_and_curve(y_mv, mv_data["signature_score"].values)
             rows.append(
                 {
                     "endpoint": endpoint_name,
@@ -1667,8 +2114,15 @@ def _run_binary(
                     "or_clipped": fit_m["or_clipped"],
                     "p_value": fit_m["p_value"],
                     "bh_fdr": np.nan,
-                    "roc_auc": round(float(roc_auc_score(y_mv, fit_m["pred_probs"])), 4),
-                    "raw_score_auc": round(float(roc_auc_score(y_mv, mv_data["signature_score"].values)), 4),
+                    "roc_auc": round(auc_m, 4) if math.isfinite(auc_m) else np.nan,
+                    "raw_score_auc": round(raw_auc_m, 4) if math.isfinite(raw_auc_m) else np.nan,
+                    "converged": fit_m["converged"],
+                    "grad_inf_norm": fit_m["grad_inf_norm"],
+                    "hessian_cond": fit_m["hessian_cond"],
+                    "separation_detected": fit_m["separation_detected"],
+                    "used_l2_fallback": fit_m["used_l2_fallback"],
+                    "penalizer_used": fit_m["penalizer_used"],
+                    "inference_note": fit_m["inference_note"],
                     "covariates_adjusted": ",".join(cov_cols),
                 }
             )
@@ -1683,7 +2137,7 @@ def _run_binary(
 
     res_df = _apply_separate_bh_fdr(pd.DataFrame(rows))
 
-    fig_info = _plot_binary_outcome(work, res_df.iloc[0], pred_u, endpoint_name, figures_dir)
+    fig_info = _plot_binary_outcome(work, res_df.iloc[0], fpr_u, tpr_u, endpoint_name, figures_dir)
     outcome_attrition = {
         "outcome_missing_dropped": n_missing_outcome,
         "final_modeled_patients": n_valid,
@@ -1699,8 +2153,8 @@ def _run_continuous(
     covariates: list[str],
     figures_dir: Path,
     warnings_list: list[str],
-) -> tuple[pd.DataFrame, dict[str, Any], dict[str, str], dict[str, int]]:
-    """连续临床严重度结局：Spearman 秩相关 + 线性回归 OLS（Beta/95% CI/BH-FDR）。"""
+) -> tuple[pd.DataFrame, dict[str, Any], dict[str, Any], dict[str, int]]:
+    """连续临床严重度结局：Spearman 秩相关 + OLS+HC3（含验秩与高杠杆保护）+ 近似偏 Spearman。"""
     v_col = _detect_col(pt_df, value_col, (value_col,))
     assert v_col is not None
 
@@ -1719,9 +2173,21 @@ def _run_continuous(
         )
     _check_zero_score_variance(work, warnings_list, endpoint_name)
 
-    rho, sp_p = stats.spearmanr(work["signature_score"].values, work["_val"].values)
-    ols_uni = sm.OLS(work["_val"].values, sm.add_constant(work[["signature_score"]], has_constant="add")).fit()
-    ci_u = ols_uni.conf_int().loc["signature_score"]
+    y_uni = work["_val"].to_numpy(dtype=np.float64)
+    x_uni = work["signature_score"].to_numpy(dtype=np.float64)
+    rho, sp_p = stats.spearmanr(x_uni, y_uni)
+    X_uni = np.column_stack([np.ones(n_valid, dtype=np.float64), x_uni])
+    ols_u = fit_ols_with_hc3(y_uni, X_uni, feature_idx=1)
+
+    if not ols_u["design_full_rank"] or not ols_u["hc3_valid"]:
+        warnings_list.append(
+            f"连续回归稳健推断失效提醒：单因素线性模型设计矩阵秩亏或存在高杠杆样本"
+            f"（design_full_rank={ols_u['design_full_rank']}，max_leverage={ols_u['max_leverage']:.4g}），"
+            "已将失效的 HC3 标准误、置信区间与 P 值置为 NaN，严禁输出虚假有效推断。"
+        )
+
+    def _r4(v: float) -> float:
+        return round(float(v), 4) if math.isfinite(float(v)) else np.nan
 
     rows: list[dict[str, Any]] = [
         {
@@ -1729,14 +2195,30 @@ def _run_continuous(
             "endpoint_type": "continuous",
             "model": "univariate_linear",
             "n_patients": n_valid,
-            "spearman_rho": round(float(rho), 4),
+            "spearman_rho": _r4(float(rho)),
             "spearman_p": float(sp_p),
-            "beta": round(float(ols_uni.params["signature_score"]), 4),
-            "ci_lower": round(float(ci_u.iloc[0]), 4),
-            "ci_upper": round(float(ci_u.iloc[1]), 4),
-            "p_value": float(ols_uni.pvalues["signature_score"]),
+            "beta": _r4(ols_u["beta"]),
+            "se": float(ols_u["se"]),
+            "ci_lower": _r4(ols_u["ci_lower"]),
+            "ci_upper": _r4(ols_u["ci_upper"]),
+            "p_value": float(ols_u["p_value"]),
             "bh_fdr": np.nan,
-            "r_squared": round(float(ols_uni.rsquared), 4),
+            "hc3_se": float(ols_u["hc3_se"]),
+            "hc3_ci_lower": _r4(ols_u["hc3_ci_lower"]),
+            "hc3_ci_upper": _r4(ols_u["hc3_ci_upper"]),
+            "hc3_p_value": float(ols_u["hc3_p_value"]),
+            "hc3_bh_fdr": np.nan,
+            "design_rank": int(ols_u["design_rank"]),
+            "design_full_rank": bool(ols_u["design_full_rank"]),
+            "max_leverage": round(float(ols_u["max_leverage"]), 6) if math.isfinite(ols_u["max_leverage"]) else np.nan,
+            "hc3_valid": bool(ols_u["hc3_valid"]),
+            "partial_spearman_rho": np.nan,
+            "partial_spearman_df": np.nan,
+            "partial_spearman_ci_lower": np.nan,
+            "partial_spearman_ci_upper": np.nan,
+            "partial_spearman_p": np.nan,
+            "partial_spearman_valid": False,
+            "r_squared": _r4(ols_u["r_squared"]),
             "covariates_adjusted": "",
         }
     ]
@@ -1758,31 +2240,76 @@ def _run_continuous(
         mv_status["n_predictors"] = n_predictors
 
         if spp >= 10.0 and len(cov_cols) > 0:
-            mv_rho, mv_sp_p = stats.spearmanr(mv_data["signature_score"].values, mv_data["_val"].values)
-            ols_mv = sm.OLS(
-                mv_data["_val"].values,
-                sm.add_constant(mv_data[["signature_score", *cov_cols]], has_constant="add"),
-            ).fit()
-            ci_m = ols_mv.conf_int().loc["signature_score"]
+            y_mv = mv_data["_val"].to_numpy(dtype=np.float64)
+            x_mv = mv_data["signature_score"].to_numpy(dtype=np.float64)
+            mv_rho, mv_sp_p = stats.spearmanr(x_mv, y_mv)
+            X_mv = np.column_stack(
+                [
+                    np.ones(len(mv_data), dtype=np.float64),
+                    mv_data[["signature_score", *cov_cols]].to_numpy(dtype=np.float64),
+                ]
+            )
+            ols_m = fit_ols_with_hc3(y_mv, X_mv, feature_idx=1)
+
+            if not ols_m["design_full_rank"]:
+                warnings_list.append(
+                    f"多因素连续回归共线性秩亏提醒：设计矩阵共 {ols_m['p']} 列但实际秩仅 {ols_m['design_rank']}（design_full_rank=False），"
+                    "存在多变量完全共线，已将 hc3_valid 置为 False 且将失效的 HC3 统计量置为 NaN，严禁输出虚假有效 P 值。"
+                )
+            elif not ols_m["hc3_valid"]:
+                warnings_list.append(
+                    f"多因素连续回归高杠杆失效提醒：完整病例最大杠杆 max_leverage={ols_m['max_leverage']:.6f} >= 1-1e-8"
+                    "（常见于单例哑变量导致 h_i=1 使 HC3 分母为零），已将 hc3_valid 置为 False 且将 HC3 统计量置为 NaN。"
+                )
+
+            raw_cov_resolved = [_detect_col(work, c, (c,)) for c in covariates]
+            raw_cov_cols = [c for c in raw_cov_resolved if c is not None]
+            ps_res = approx_partial_spearman(
+                x_mv,
+                y_mv,
+                work.loc[mv_data.index, raw_cov_cols],
+            )
+            if not ps_res["valid"]:
+                warnings_list.append(
+                    f"近似偏 Spearman 降级提醒：完整病例残差自由度不足（df={ps_res['df']}）或残差方差为零，"
+                    "partial_spearman_valid 已置为 False。"
+                )
+
             rows.append(
                 {
                     "endpoint": endpoint_name,
                     "endpoint_type": "continuous",
                     "model": "multivariate_linear",
                     "n_patients": int(len(mv_data)),
-                    "spearman_rho": round(float(mv_rho), 4),
+                    "spearman_rho": _r4(float(mv_rho)),
                     "spearman_p": float(mv_sp_p),
-                    "beta": round(float(ols_mv.params["signature_score"]), 4),
-                    "ci_lower": round(float(ci_m.iloc[0]), 4),
-                    "ci_upper": round(float(ci_m.iloc[1]), 4),
-                    "p_value": float(ols_mv.pvalues["signature_score"]),
+                    "beta": _r4(ols_m["beta"]),
+                    "se": float(ols_m["se"]),
+                    "ci_lower": _r4(ols_m["ci_lower"]),
+                    "ci_upper": _r4(ols_m["ci_upper"]),
+                    "p_value": float(ols_m["p_value"]),
                     "bh_fdr": np.nan,
-                    "r_squared": round(float(ols_mv.rsquared), 4),
+                    "hc3_se": float(ols_m["hc3_se"]),
+                    "hc3_ci_lower": _r4(ols_m["hc3_ci_lower"]),
+                    "hc3_ci_upper": _r4(ols_m["hc3_ci_upper"]),
+                    "hc3_p_value": float(ols_m["hc3_p_value"]),
+                    "hc3_bh_fdr": np.nan,
+                    "design_rank": int(ols_m["design_rank"]),
+                    "design_full_rank": bool(ols_m["design_full_rank"]),
+                    "max_leverage": round(float(ols_m["max_leverage"]), 6) if math.isfinite(ols_m["max_leverage"]) else np.nan,
+                    "hc3_valid": bool(ols_m["hc3_valid"]),
+                    "partial_spearman_rho": _r4(ps_res["rho"]),
+                    "partial_spearman_df": int(ps_res["df"]) if ps_res["valid"] else np.nan,
+                    "partial_spearman_ci_lower": _r4(ps_res["ci_lower"]),
+                    "partial_spearman_ci_upper": _r4(ps_res["ci_upper"]),
+                    "partial_spearman_p": float(ps_res["p_value"]),
+                    "partial_spearman_valid": bool(ps_res["valid"]),
+                    "r_squared": _r4(ols_m["r_squared"]),
                     "covariates_adjusted": ",".join(cov_cols),
                 }
             )
             mv_status["executed"] = True
-            mv_status["reason"] = f"完整样本数 {len(mv_data)}，平均每变量样本数 {spp:.1f} >= 10，已完成多因素线性回归校正。"
+            mv_status["reason"] = f"完整样本数 {len(mv_data)}，平均每变量样本数 {spp:.1f} >= 10，已完成多因素线性回归校正（含 HC3 与近似偏 Spearman）。"
         else:
             mv_status["downgraded_to_univariate"] = True
             mv_status["reason"] = (
@@ -1790,7 +2317,8 @@ def _run_continuous(
                 "已自动降级为单因素线性回归以避免过拟合。"
             )
 
-    res_df = _apply_separate_bh_fdr(pd.DataFrame(rows))
+    res_df = _apply_separate_bh_fdr(pd.DataFrame(rows), p_col="p_value", fdr_col="bh_fdr")
+    res_df = _apply_separate_bh_fdr(res_df, p_col="hc3_p_value", fdr_col="hc3_bh_fdr")
 
     fig_info = _plot_continuous_scatter(work, res_df.iloc[0], endpoint_name, figures_dir)
     outcome_attrition = {
@@ -1811,7 +2339,11 @@ def _plot_km_curve(
     endpoint_name: str,
     split_rule: str,
     figures_dir: Path,
-) -> dict[str, str]:
+    *,
+    KaplanMeierFitter: Any,
+    logrank_test: Any,
+    multivariate_logrank_test: Any,
+) -> dict[str, Any]:
     apply_academic_style(font_size=10.0)
     fig, ax = plt.subplots(figsize=(6.8, 5.2))
 
@@ -1860,22 +2392,37 @@ def _plot_km_curve(
 
     saved = save_figure(fig, figures_dir, f"km_{endpoint_name}", formats=("png", "svg"), dpi=300)
     plt.close(fig)
+    png_sha = _sha256_file(Path(saved["png"]))
+    svg_sha = _sha256_file(Path(saved["svg"]))
     return {
         "id": f"km_{endpoint_name}",
         "title": f"Kaplan-Meier Survival Curve ({endpoint_name})",
         "png": f"figures/{Path(saved['png']).name}",
         "svg": f"figures/{Path(saved['svg']).name}",
+        "png_sha256": png_sha,
+        "svg_sha256": svg_sha,
+        "vector_sha256": svg_sha,
         "source_table": "tables/validation_results.csv",
+        "audit": {
+            "source_data": "tables/patient_scores.csv",
+            "source_is_private": True,
+            "clipped_significant_points": 0,
+            "plotted_color_categories": list(present_groups),
+            "legend_color_categories": list(present_groups),
+            "x_axis_units": ["follow_up_time"],
+            "omitted_opposing_members": 0,
+        },
     }
 
 
 def _plot_binary_outcome(
     work: pd.DataFrame,
     uni_row: pd.Series,
-    pred_probs: np.ndarray,
+    fpr: np.ndarray,
+    tpr: np.ndarray,
     endpoint_name: str,
     figures_dir: Path,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     apply_academic_style(font_size=10.0)
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.4, 4.4))
 
@@ -1901,7 +2448,6 @@ def _plot_binary_outcome(
         f"{endpoint_name}\nOR={uni_row['or']:.3g} ({uni_row['ci_lower']:.3g}–{uni_row['ci_upper']:.3g}), FDR={uni_row['bh_fdr']:.3g}"
     )
 
-    fpr, tpr, _ = roc_curve(work["_y"].values.astype(int), pred_probs)
     dir_note = " (protective OR<1)" if float(uni_row["log_or"]) < 0 else ""
     ax2.plot(fpr, tpr, color=HIGH_LOW_COLORS["high"], linewidth=2.2, label=f"AUC = {uni_row['roc_auc']:.3f}{dir_note}")
     ax2.plot([0, 1], [0, 1], linestyle="--", color="#7F8C8D", linewidth=1.0)
@@ -1913,12 +2459,26 @@ def _plot_binary_outcome(
 
     saved = save_figure(fig, figures_dir, f"binary_{endpoint_name}", formats=("png", "svg"), dpi=300)
     plt.close(fig)
+    png_sha = _sha256_file(Path(saved["png"]))
+    svg_sha = _sha256_file(Path(saved["svg"]))
     return {
         "id": f"binary_{endpoint_name}",
         "title": f"Binary Outcome Association & ROC ({endpoint_name})",
         "png": f"figures/{Path(saved['png']).name}",
         "svg": f"figures/{Path(saved['svg']).name}",
+        "png_sha256": png_sha,
+        "svg_sha256": svg_sha,
+        "vector_sha256": svg_sha,
         "source_table": "tables/validation_results.csv",
+        "audit": {
+            "source_data": "tables/patient_scores.csv",
+            "source_is_private": True,
+            "clipped_significant_points": 0,
+            "plotted_color_categories": ["Negative", "Positive"],
+            "legend_color_categories": ["Negative", "Positive"],
+            "x_axis_units": ["outcome_group_and_fpr"],
+            "omitted_opposing_members": 0,
+        },
     }
 
 
@@ -1927,23 +2487,31 @@ def _plot_continuous_scatter(
     uni_row: pd.Series,
     endpoint_name: str,
     figures_dir: Path,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     apply_academic_style(font_size=10.0)
     x = work["signature_score"].values.astype(np.float64)
     y = work["_val"].values.astype(np.float64)
 
     fig, ax = plt.subplots(figsize=(6.6, 5.0))
-    ax.scatter(x, y, s=34, color=ACADEMIC_PALETTE[0], alpha=0.82, edgecolors="white", linewidths=0.5)
+    ax.scatter(
+        x,
+        y,
+        s=34,
+        color=ACADEMIC_PALETTE[0],
+        alpha=0.82,
+        edgecolors="white",
+        linewidths=0.5,
+        label="Patients",
+    )
 
-    # 拟合直线与 95% 置信带
+    # 纯 numpy+scipy 拟合直线与 95% 置信带
     x_grid = np.linspace(float(np.min(x)), float(np.max(x)), 100)
-    ols = sm.OLS(y, sm.add_constant(x, has_constant="add")).fit()
-    pred = ols.get_prediction(sm.add_constant(x_grid, has_constant="add")).summary_frame(alpha=0.05)
-    ax.plot(x_grid, pred["mean"].values, color=HIGH_LOW_COLORS["high"], linewidth=2.0)
+    mean_pred, ci_lo, ci_hi = ols_prediction_band(x, y, x_grid, alpha=0.05)
+    ax.plot(x_grid, mean_pred, color=HIGH_LOW_COLORS["high"], linewidth=2.0, label="OLS fit (95% CI)")
     ax.fill_between(
         x_grid,
-        pred["mean_ci_lower"].values,
-        pred["mean_ci_upper"].values,
+        ci_lo,
+        ci_hi,
         color=HIGH_LOW_COLORS["high"],
         alpha=0.16,
     )
@@ -1967,16 +2535,35 @@ def _plot_continuous_scatter(
     ax.set_xlabel("Signature Score")
     ax.set_ylabel(endpoint_name)
     ax.set_title(f"Continuous Clinical Severity Association ({endpoint_name})")
+    ax.legend(loc="lower right")
     fig.tight_layout()
+
+    xlim = ax.get_xlim()
+    ylim = ax.get_ylim()
+    clipped_cnt = int(np.sum((x < xlim[0]) | (x > xlim[1]) | (y < ylim[0]) | (y > ylim[1])))
 
     saved = save_figure(fig, figures_dir, f"continuous_{endpoint_name}", formats=("png", "svg"), dpi=300)
     plt.close(fig)
+    png_sha = _sha256_file(Path(saved["png"]))
+    svg_sha = _sha256_file(Path(saved["svg"]))
     return {
         "id": f"continuous_{endpoint_name}",
         "title": f"Continuous Severity Association ({endpoint_name})",
         "png": f"figures/{Path(saved['png']).name}",
         "svg": f"figures/{Path(saved['svg']).name}",
+        "png_sha256": png_sha,
+        "svg_sha256": svg_sha,
+        "vector_sha256": svg_sha,
         "source_table": "tables/validation_results.csv",
+        "audit": {
+            "source_data": "tables/patient_scores.csv",
+            "source_is_private": True,
+            "clipped_significant_points": clipped_cnt,
+            "plotted_color_categories": ["Patients", "OLS fit (95% CI)"],
+            "legend_color_categories": ["Patients", "OLS fit (95% CI)"],
+            "x_axis_units": ["signature_score"],
+            "omitted_opposing_members": 0,
+        },
     }
 
 
@@ -2009,6 +2596,10 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
             suggestion="请传入连续结局数值列名（如 `--value-col severity`）后重试。",
         )
 
+    if args.endpoint_type == "time_to_event":
+        # 仅生存分析终点延迟校验 lifelines 依赖（缺失时返回退出码 2 / OPTIONAL_DEPENDENCY_MISSING）
+        _import_lifelines()
+
     matrix_path = Path(args.matrix)
     meta_path = Path(args.metadata)
     sig_path = Path(args.signature)
@@ -2027,11 +2618,19 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
     if gene_map_path is not None:
         _assert_safe_input_path(gene_map_path, "跨平台基因映射表（--gene-map）")
 
-    # 1. 读取元数据（强制 ID 与分期列按字符串读入，严禁吞掉前导零）、特征基因与表达矩阵
+    # 1. 读取元数据（强制 ID 与分期/部位列按字符串读入，严禁吞掉前导零）、特征基因与表达矩阵
     meta_df = _read_metadata(
         meta_path,
         explicit_str_cols=[
-            c for c in (args.sample_col, args.patient_col, args.stage_col, args.exclude_baseline_event_col) if c
+            c
+            for c in (
+                args.sample_col,
+                args.patient_col,
+                args.stage_col,
+                args.unit_col,
+                args.exclude_baseline_event_col,
+            )
+            if c
         ],
     )
     sample_col = _detect_col(meta_df, args.sample_col, ("sample_id", "sample", "barcode", "geo_accession", "file_name"))
@@ -2044,12 +2643,14 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         )
     patient_col = _detect_col(meta_df, args.patient_col, ("patient_id", "case_id", "submitter_id", "patient")) or sample_col
 
+    warnings_list: list[str] = []
     sig_genes = _load_signature_genes(sig_path)
     raw_mat, mat_info = _load_bulk_matrix(matrix_path, meta_df, sample_col, norm_col=args.norm_col)
-    norm_mat, map_info = _apply_gene_map_and_normalize_index(raw_mat, gene_map_path)
+    norm_mat, map_info, gene_map_audit_df, gene_provenance, blocked_by_target = (
+        _apply_gene_map_and_normalize_index(raw_mat, gene_map_path, warnings_list=warnings_list)
+    )
 
-    # 2. 先执行患者对齐、防同患者多病程混并、同患者结局冲突检查与初诊已发生事件剔除，得到实际进入分析的患者表达矩阵
-    warnings_list: list[str] = []
+    # 2. 先执行患者对齐、防同患者多病程/多部位混并、同患者结局冲突检查与初诊已发生事件剔除
     outcome_check_cols = [
         c
         for c in (
@@ -2068,6 +2669,7 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         stage_col=args.stage_col,
         baseline_stage=args.baseline_stage,
         exclude_baseline_event_col=args.exclude_baseline_event_col,
+        unit_col=args.unit_col,
         outcome_cols=outcome_check_cols,
         warnings_list=warnings_list,
     )
@@ -2078,16 +2680,20 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         sig_genes,
         min_coverage=float(args.min_coverage),
         min_matched_genes=int(args.min_matched_genes),
+        gene_provenance=gene_provenance,
+        blocked_by_target=blocked_by_target,
     )
     warnings_list.extend(cov_warnings)
 
-    # 4. 患者级连续评分
+    # 4. 患者级连续评分（遵循显式 --expression-scale）
     scores, groups, log2_transformed = _compute_patient_scores(
         pt_expr,
         matched_genes,
         method=args.score_method,
         split_rule=args.split_rule,
         seed=int(args.seed),
+        expression_scale=args.expression_scale,
+        warnings_list=warnings_list,
     )
     pt_meta["signature_score"] = pt_meta[patient_col].map(scores).astype(float)
     pt_meta["score_group"] = pt_meta[patient_col].map(groups).astype(str)
@@ -2130,6 +2736,8 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
 
     # 6. 写出标准底表
     score_cols_out = [patient_col, "signature_score", "score_group"]
+    if args.endpoint_type == "binary" and "pred_prob" in pt_meta.columns:
+        score_cols_out.append("pred_prob")
     for extra in (args.time_col, args.event_col, args.value_col):
         if extra and extra in pt_meta.columns and extra not in score_cols_out:
             # binary 模式绝不带入无关 time_col
@@ -2146,22 +2754,38 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         except OSError:
             pass
     _write_csv(tables_dir / "gene_matching_summary.csv", match_df)
+    _write_csv(tables_dir / "gene_mapping_audit.csv", gene_map_audit_df)
     _write_csv(tables_dir / "validation_results.csv", res_df)
 
     all_tables = [
         "tables/patient_scores.csv",
         "tables/gene_matching_summary.csv",
+        "tables/gene_mapping_audit.csv",
         "tables/validation_results.csv",
     ]
     all_figures = [fig_info]
 
+    def _file_hash_entry(role: str, path_obj: Path) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "role": role,
+            "path": str(path_obj),
+            "sha256": _sha256_path(path_obj),
+        }
+        if path_obj.is_file():
+            entry["size_bytes"] = int(path_obj.stat().st_size)
+        return entry
+
     input_hashes = [
-        {"path": str(matrix_path), "sha256": _sha256_path(matrix_path)},
-        {"path": str(meta_path), "sha256": _sha256_file(meta_path)},
-        {"path": str(sig_path), "sha256": _sha256_file(sig_path)},
+        _file_hash_entry("matrix", matrix_path),
+        _file_hash_entry("metadata", meta_path),
+        _file_hash_entry("signature", sig_path),
     ]
     if gene_map_path is not None:
-        input_hashes.append({"path": str(gene_map_path), "sha256": _sha256_file(gene_map_path)})
+        input_hashes.append(_file_hash_entry("gene_map", gene_map_path))
+
+    expression_scale_status = (
+        "scale_unknown" if args.expression_scale == "unknown" else args.expression_scale
+    )
 
     params_dict = {
         "endpoint_type": args.endpoint_type,
@@ -2171,6 +2795,9 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         "covariates": covariates,
         "stage_col": args.stage_col,
         "baseline_stage": args.baseline_stage,
+        "unit_col": args.unit_col,
+        "expression_scale": args.expression_scale,
+        "expression_scale_status": expression_scale_status,
         "exclude_baseline_event_col": args.exclude_baseline_event_col,
         "min_coverage": float(args.min_coverage),
         "min_matched_genes": int(args.min_matched_genes),
@@ -2206,6 +2833,8 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         "tool": "validation.py",
         "endpoint_type": args.endpoint_type,
         "endpoint_name": args.endpoint_name,
+        "expression_scale": args.expression_scale,
+        "expression_scale_status": expression_scale_status,
         "gene_coverage": cov_info,
         "warnings": warnings_list,
         "attrition": attrition,
@@ -2263,6 +2892,17 @@ def build_parser() -> FriendlyArgumentParser:
     p_run.add_argument("--patient-col", default=None, help="独立患者编号列名")
     p_run.add_argument("--stage-col", default=None, help="病程/采样阶段列名")
     p_run.add_argument("--baseline-stage", default=None, help="筛选保留的基线病程取值（须配合 --stage-col）")
+    p_run.add_argument(
+        "--unit-col",
+        default=None,
+        help="解剖部位、器官侧别（如左右眼/左右肺/脑区）或纵向访视列名（同患者多单位并存时直接拦截）",
+    )
+    p_run.add_argument(
+        "--expression-scale",
+        default="auto",
+        choices=["auto", "log2", "linear", "unknown"],
+        help="表达矩阵数值尺度声明（auto/log2/linear/unknown，默认 auto；unknown 禁止隐式自动 log2）",
+    )
     p_run.add_argument("--exclude-baseline-event-col", default=None, help="剔除初诊已发生事件病例的标记列名")
     p_run.add_argument("--score-method", default="zscore", choices=["zscore", "ssgsea"], help="患者级连续评分方法（默认 zscore）")
     p_run.add_argument("--split-rule", default="median", choices=["median", "tertile"], help="KM 预设分位分组规则（默认 median）")

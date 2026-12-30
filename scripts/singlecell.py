@@ -44,13 +44,13 @@ from scipy import io as scipy_io
 from scipy import sparse, stats
 from scipy.sparse.linalg import LinearOperator, svds
 from sklearn.neighbors import NearestNeighbors
-from statsmodels.stats.multitest import multipletests
 
-# 复用同目录 plotting.py 的统一学术配色、300 dpi+SVG 出图与脱敏辅助
+# 复用同目录 plotting.py 的统一学术配色、300 dpi+SVG 出图与脱敏辅助，以及 _stats_core.bh_fdr
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
+from _stats_core import bh_fdr  # noqa: E402
 from plotting import (  # noqa: E402
     ACADEMIC_PALETTE,
     EXIT_ARG,
@@ -468,6 +468,65 @@ def _make_unique_names(names: list[str]) -> list[str]:
     return out
 
 
+def _validate_raw_counts_matrix(mat: Any, source_label: str) -> None:
+    """稀疏/稠密零拷贝校验原始计数矩阵：拒绝负值、非有限值及显著非整数（|x - round(x)| > 1e-4）。"""
+    if sparse.issparse(mat):
+        data = np.asarray(mat.data, dtype=np.float64)
+    else:
+        data = np.asarray(mat, dtype=np.float64).ravel()
+
+    if data.size == 0:
+        return
+
+    non_finite_cnt = int(np.sum(~np.isfinite(data)))
+    if non_finite_cnt > 0:
+        raise SingleCellError(
+            exit_code=EXIT_DATA,
+            error_code="NON_INTEGER_RAW_COUNTS",
+            reason=(
+                f"单细胞原始计数校验失败：{source_label} 中检测到 {non_finite_cnt} 个 NaN/Inf 非有限值，"
+                "不符合原始 UMI 整数计数前提，严禁静默替换为 0 后送入质控或 PyDESeq2。"
+            ),
+            suggestion="请检查上游矩阵导出流程并提供完整无缺失的原始 UMI 整数计数矩阵（或在 `.h5ad` 的 `layers['counts']` 保存真实原始计数）。",
+            details={"source": source_label, "non_finite_count": non_finite_cnt},
+        )
+
+    neg_cnt = int(np.sum(data < 0.0))
+    if neg_cnt > 0:
+        min_val = float(np.min(data))
+        raise SingleCellError(
+            exit_code=EXIT_DATA,
+            error_code="NON_INTEGER_RAW_COUNTS",
+            reason=(
+                f"单细胞原始计数校验失败：{source_label} 中检测到 {neg_cnt} 个负值（最小值 {min_val:.4g}），"
+                "疑似已中心化/缩放表达矩阵，严禁静默截断为 0 伪造原始计数。"
+            ),
+            suggestion="请提供未经中心化/归一化的原始 UMI 非负整数计数矩阵（或将真实原始计数存入 `.h5ad` 的 `layers['counts']`）后重试。",
+            details={"source": source_label, "negative_count": neg_cnt, "min_value": min_val},
+        )
+
+    frac_diff = np.abs(data - np.rint(data))
+    non_int_mask = frac_diff > 1e-4
+    non_int_cnt = int(np.sum(non_int_mask))
+    if non_int_cnt > 0:
+        max_frac = float(np.max(frac_diff))
+        raise SingleCellError(
+            exit_code=EXIT_DATA,
+            error_code="NON_INTEGER_RAW_COUNTS",
+            reason=(
+                f"单细胞原始计数校验失败：{source_label} 中检测到 {non_int_cnt} 个显著非整数数值"
+                f"（最大小数偏差 {max_frac:.4g} > 1e-4），疑似已做 log1p / CPM / TP10K 标准化，"
+                "严禁静默四舍五入伪造整数计数送入 PyDESeq2。"
+            ),
+            suggestion="请下载或导出真实原始 UMI 整数计数矩阵（或在 `.h5ad` 中将真实原始计数写入 `layers['counts']`）后重新运行。",
+            details={
+                "source": source_label,
+                "non_integer_count": non_int_cnt,
+                "max_fractional_deviation": round(max_frac, 6),
+            },
+        )
+
+
 def _read_10x_dir_sparse(dir_path: Path, matrix_id: str) -> ad.AnnData:
     mtx_file = _find_10x_file(dir_path, ("matrix.mtx.gz", "matrix.mtx"))
     feat_file = _find_10x_file(
@@ -515,7 +574,7 @@ def _read_10x_dir_sparse(dir_path: Path, matrix_id: str) -> ad.AnnData:
     obs["orig_barcode"] = barcodes
     obs["matrix_id"] = matrix_id
     var = pd.DataFrame(index=gene_names)
-    return ad.AnnData(X=x_csr, obs=obs, var=var)
+    return ad.AnnData(X=x_csr, obs=obs, var=var, layers={"counts": x_csr.copy()})
 
 
 def _read_single_unit(path: Path, matrix_id: str) -> ad.AnnData:
@@ -523,10 +582,27 @@ def _read_single_unit(path: Path, matrix_id: str) -> ad.AnnData:
         return _read_10x_dir_sparse(path, matrix_id)
     if path.is_file() and path.suffix.lower() == ".h5ad":
         adata = ad.read_h5ad(path)
-        if sparse.issparse(adata.X):
-            adata.X = adata.X.tocsr().astype(np.float32)
+        if "counts" in adata.layers:
+            raw_layer = adata.layers["counts"]
+            _validate_raw_counts_matrix(raw_layer, 'layers["counts"]')
+            counts_csr = (
+                raw_layer.tocsr().astype(np.float32)
+                if sparse.issparse(raw_layer)
+                else sparse.csr_matrix(np.asarray(raw_layer, dtype=np.float32))
+            )
+            counts_csr.eliminate_zeros()
+            adata.layers["counts"] = counts_csr
+            adata.X = counts_csr.copy()
         else:
-            adata.X = sparse.csr_matrix(np.asarray(adata.X, dtype=np.float32))
+            _validate_raw_counts_matrix(adata.X, ".X")
+            counts_csr = (
+                adata.X.tocsr().astype(np.float32)
+                if sparse.issparse(adata.X)
+                else sparse.csr_matrix(np.asarray(adata.X, dtype=np.float32))
+            )
+            counts_csr.eliminate_zeros()
+            adata.X = counts_csr
+            adata.layers["counts"] = counts_csr.copy()
         adata.var_names_make_unique()
         adata.obs_names = _make_unique_names([f"{matrix_id}__{x}" for x in adata.obs_names.astype(str)])
         if "matrix_id" not in adata.obs.columns:
@@ -765,11 +841,25 @@ def _load_inputs_with_dedup(
 def _sparse_qc_filter(
     adata: ad.AnnData, warnings_list: list[str]
 ) -> tuple[ad.AnnData, dict[str, Any]]:
-    """按样本/矩阵执行稀疏自适应 MAD 质控，保留原始计数至 layers['counts']。"""
-    x_csr = sparse.csr_matrix(adata.X, dtype=np.float32)
+    """按样本/矩阵执行稀疏自适应 MAD 质控，优先校验并使用真实原始计数层 layers['counts']。"""
+    if "counts" in adata.layers:
+        raw_src = adata.layers["counts"]
+        _validate_raw_counts_matrix(raw_src, 'layers["counts"]')
+        x_csr = (
+            raw_src.tocsr().astype(np.float32)
+            if sparse.issparse(raw_src)
+            else sparse.csr_matrix(np.asarray(raw_src, dtype=np.float32))
+        )
+    else:
+        _validate_raw_counts_matrix(adata.X, ".X")
+        x_csr = (
+            adata.X.tocsr().astype(np.float32)
+            if sparse.issparse(adata.X)
+            else sparse.csr_matrix(np.asarray(adata.X, dtype=np.float32))
+        )
     # 清理 CSR 显式存储的 0.0，防止虚增每细胞检出基因数
     x_csr.eliminate_zeros()
-    # 原始整数计数保留在 layers['counts']
+    adata.X = x_csr
     adata.layers["counts"] = x_csr.copy()
 
     n_cells_before = int(adata.n_obs)
@@ -1504,7 +1594,7 @@ def _run_offline_enrichment(
             }
         )
     if rows:
-        padjs = multipletests(pvals, method="fdr_bh")[1]
+        padjs = bh_fdr(pvals)
         for r, q in zip(rows, padjs, strict=True):
             r["padj"] = float(q)
     return pd.DataFrame(rows).sort_values("padj", ascending=True).reset_index(drop=True)
@@ -1526,10 +1616,10 @@ def _run_pseudobulk_de(
     tables_dir: Path,
     figures_dir: Path,
     warnings_list: list[str],
-) -> tuple[dict[str, Any], list[str], list[dict[str, str]]]:
+) -> tuple[dict[str, Any], list[str], list[dict[str, Any]]]:
     """目标亚群内按 (patient_id, group) 聚合原始整数计数，保护配对设计并自动分流 PyDESeq2 / 探索模式。"""
     generated_tables: list[str] = []
-    generated_figures: list[dict[str, str]] = []
+    generated_figures: list[dict[str, Any]] = []
 
     sub = adata[adata.obs["cell_type"].astype(str) == target_celltype]
     if sub.n_obs == 0:
@@ -1558,31 +1648,54 @@ def _run_pseudobulk_de(
             generated_figures,
         )
 
-    # 自动补齐 control/case 名称（若未显式传入）
-    avail_groups = [
-        g for g in pd.unique(sub.obs[group_col].astype(str)).tolist()
-        if g.strip().lower() not in {"", "na", "nan", "none"}
-    ]
-    ctrl = control_group or (avail_groups[0] if len(avail_groups) >= 2 else None)
-    case = case_group or (avail_groups[1] if len(avail_groups) >= 2 else None)
+    # 真实组间推断禁止自动挑前两组：传入 --group-col 时必须同时显式传互斥的 --control-group 与 --case-group
+    ctrl = _clean_str(control_group)
+    case = _clean_str(case_group)
     if not ctrl or not case:
-        return (
-            {
-                "pseudobulk_mode": "exploratory_only",
-                "reason": f"目标亚群内分组列 `{group_col}` 有效组别少于 2 组，已自动转为探索模式，不输出组间 P 值。",
-                "n_control_patients": 0,
-                "n_case_patients": 0,
-                "n_unique_patients": 0,
-                "n_pseudobulk_samples": 0,
-                "n_paired_patients": 0,
-                "batch_confounded": False,
-                "paired_design_used": False,
-            },
-            generated_tables,
-            generated_figures,
+        raise SingleCellError(
+            exit_code=EXIT_DATA,
+            error_code="EXPLICIT_GROUPS_REQUIRED",
+            reason=(
+                f"指定组间比较列 `--group-col {group_col}` 时，必须同时显式传入 `--control-group` 与 `--case-group`，"
+                "严禁隐式自动挑选排序前两组（防止把排在首位的 Unknown/Other 混作对照组）。"
+            ),
+            suggestion="请显式补充 `--control-group <对照组>` 与 `--case-group <病例组>` 参数后重试。",
+            details={"group_col": group_col, "control_group": control_group, "case_group": case_group},
+        )
+    if ctrl == case:
+        raise SingleCellError(
+            exit_code=EXIT_DATA,
+            error_code="OVERLAPPING_GROUPS",
+            reason=f"指定的 `--control-group`（`{ctrl}`）与 `--case-group`（`{case}`）完全相同，严禁重叠分组比较。",
+            suggestion="请为 `--control-group` 与 `--case-group` 指定两个互斥的不同分组取值后重试。",
+            details={"group_col": group_col, "group_value": ctrl},
+        )
+
+    # 统计组列全部唯一值分布，并自动排除未列入 {ctrl, case} 的其他分组（如首位 Unknown/Other/NA）
+    all_group_series = adata.obs[group_col].astype(str).str.strip().replace("", "NA")
+    sub_group_series = sub.obs[group_col].astype(str).str.strip().replace("", "NA")
+    group_value_counts_cells = {str(k): int(v) for k, v in all_group_series.value_counts(dropna=False).items()}
+    target_group_value_counts_cells = {str(k): int(v) for k, v in sub_group_series.value_counts(dropna=False).items()}
+    selected_group_set = {ctrl, case}
+    excluded_groups = sorted(g for g in group_value_counts_cells if g not in selected_group_set)
+    excluded_cells_mask = ~all_group_series.isin(selected_group_set)
+    excluded_target_cells_mask = ~sub_group_series.isin(selected_group_set)
+    excluded_cells_total = int(excluded_cells_mask.sum())
+    excluded_target_cells = int(excluded_target_cells_mask.sum())
+    excluded_patients_total = (
+        int(adata.obs.loc[excluded_cells_mask, patient_col].astype(str).nunique())
+        if excluded_cells_total > 0
+        else 0
+    )
+    if excluded_groups:
+        warnings_list.append(
+            f"非比较分组自动排除提醒：分组列 `{group_col}` 中存在未列入本次比较（{case} vs {ctrl}）的其他取值"
+            f"（{', '.join(excluded_groups)}），已自动排除 {excluded_patients_total} 例患者 / {excluded_cells_total} 个细胞"
+            f"（其中目标亚群 {excluded_target_cells} 个细胞），严禁混入对照组或病例组。"
         )
 
     counts_csr = sparse.csr_matrix(sub.layers["counts"], dtype=np.float64)
+    _validate_raw_counts_matrix(counts_csr, 'layers["counts"]')
     genes = sub.var_names.astype(str).tolist()
     patients_arr = sub.obs[patient_col].astype(str).values
     groups_arr = sub.obs[group_col].astype(str).values
@@ -1604,7 +1717,6 @@ def _run_pseudobulk_de(
                 patients_below_min += 1
                 continue
             summed = np.rint(np.asarray(counts_csr[pg_mask].sum(axis=0)).ravel()).astype(np.int64)
-            summed = np.maximum(summed, 0)
             pb_sample_id = f"{pid}__{g_val}"
             pb_rows.append(summed)
             m_row: dict[str, Any] = {
@@ -1773,6 +1885,12 @@ def _run_pseudobulk_de(
                 "batch_confounded": batch_confounded,
                 "paired_design_used": False,
                 "n_genes_tested": int(len(exp_df)),
+                "group_value_counts": group_value_counts_cells,
+                "target_group_value_counts": target_group_value_counts_cells,
+                "excluded_groups": excluded_groups,
+                "excluded_cells_other_groups": excluded_cells_total,
+                "excluded_target_cells_other_groups": excluded_target_cells,
+                "excluded_patients_other_groups": excluded_patients_total,
             },
             generated_tables,
             generated_figures,
@@ -1832,7 +1950,7 @@ def _run_pseudobulk_de(
     # 如有部分极低计数基因 padj 为 NaN，保留真实 NA，同时确保有效检验基因已产出 padj
     if res_df["padj"].isna().all() and res_df["pvalue"].notna().any():
         valid_p = res_df["pvalue"].notna()
-        res_df.loc[valid_p, "padj"] = multipletests(res_df.loc[valid_p, "pvalue"].values, method="fdr_bh")[1]
+        res_df.loc[valid_p, "padj"] = bh_fdr(res_df.loc[valid_p, "pvalue"].to_numpy(dtype=np.float64))
 
     res_df = res_df.sort_values(by=["padj", "pvalue"], ascending=[True, True], na_position="last").reset_index(drop=True)
     de_csv = tables_dir / "pseudobulk_de.csv"
@@ -1875,6 +1993,12 @@ def _run_pseudobulk_de(
         "n_sig_up_padj005": n_sig_up,
         "n_sig_down_padj005": n_sig_dn,
         "top_up_genes": res_df.loc[res_df["log2FoldChange"] > 0, "gene"].head(8).astype(str).tolist(),
+        "group_value_counts": group_value_counts_cells,
+        "target_group_value_counts": target_group_value_counts_cells,
+        "excluded_groups": excluded_groups,
+        "excluded_cells_other_groups": excluded_cells_total,
+        "excluded_target_cells_other_groups": excluded_target_cells,
+        "excluded_patients_other_groups": excluded_patients_total,
     }
     if pw_summary is not None:
         pb_info["pathway_enrichment"] = pw_summary
@@ -1891,7 +2015,7 @@ def _plot_marker_dotplot(
     adata: ad.AnnData,
     markers_df: pd.DataFrame,
     figures_dir: Path,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     apply_academic_style(font_size=10.0)
     # 每个簇精选最多 3 个代表性标志基因
     chosen_genes: list[str] = []
@@ -1944,12 +2068,26 @@ def _plot_marker_dotplot(
 
     saved = save_figure(fig, figures_dir, "cluster_markers_dotplot", formats=("png", "svg"), dpi=300)
     plt.close(fig)
+    png_sha = _sha256_file(Path(saved["png"]))
+    svg_sha = _sha256_file(Path(saved["svg"]))
     return {
         "id": "cluster_markers_dotplot",
         "title": "Cluster Canonical Marker Dot Plot",
         "png": f"figures/{Path(saved['png']).name}",
         "svg": f"figures/{Path(saved['svg']).name}",
+        "png_sha256": png_sha,
+        "svg_sha256": svg_sha,
+        "vector_sha256": svg_sha,
         "source_table": "tables/cluster_markers.csv",
+        "audit": {
+            "source_data": "tables/cluster_markers.csv",
+            "source_is_private": False,
+            "clipped_significant_points": 0,
+            "plotted_color_categories": ["Mean log1p Expr"],
+            "legend_color_categories": ["Mean log1p Expr"],
+            "x_axis_units": ["marker_gene"],
+            "omitted_opposing_members": 0,
+        },
     }
 
 
@@ -1959,7 +2097,7 @@ def _plot_volcano(
     ctrl: str,
     case: str,
     figures_dir: Path,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     apply_academic_style(font_size=10.0)
     df = de_df.copy()
     df["lfc"] = pd.to_numeric(df["log2FoldChange"], errors="coerce").fillna(0.0)
@@ -1996,14 +2134,41 @@ def _plot_volcano(
     ax.legend(loc="upper right")
     fig.tight_layout()
 
+    xlim = ax.get_xlim()
+    ylim = ax.get_ylim()
+    sig_df_sub = df.loc[up | dn]
+    clipped_sig = int(
+        (
+            (sig_df_sub["lfc"] < xlim[0])
+            | (sig_df_sub["lfc"] > xlim[1])
+            | (sig_df_sub["neg_log10_q"] < ylim[0])
+            | (sig_df_sub["neg_log10_q"] > ylim[1])
+        ).sum()
+    )
+
     saved = save_figure(fig, figures_dir, "pseudobulk_volcano", formats=("png", "svg"), dpi=300)
     plt.close(fig)
+    png_sha = _sha256_file(Path(saved["png"]))
+    svg_sha = _sha256_file(Path(saved["svg"]))
+    cats = ["NS", f"Up in {case}", f"Down in {case}"]
     return {
         "id": "pseudobulk_volcano",
         "title": f"Patient-Level Pseudobulk DE ({target_celltype})",
         "png": f"figures/{Path(saved['png']).name}",
         "svg": f"figures/{Path(saved['svg']).name}",
+        "png_sha256": png_sha,
+        "svg_sha256": svg_sha,
+        "vector_sha256": svg_sha,
         "source_table": "tables/pseudobulk_de.csv",
+        "audit": {
+            "source_data": "tables/pseudobulk_de.csv",
+            "source_is_private": False,
+            "clipped_significant_points": clipped_sig,
+            "plotted_color_categories": cats,
+            "legend_color_categories": cats,
+            "x_axis_units": ["log2_fold_change"],
+            "omitted_opposing_members": 0,
+        },
     }
 
 
@@ -2013,7 +2178,7 @@ def _plot_exploratory_trend(
     ctrl: str,
     case: str,
     figures_dir: Path,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     apply_academic_style(font_size=10.0)
     top_df = exp_df.head(15).iloc[::-1]
 
@@ -2028,12 +2193,27 @@ def _plot_exploratory_trend(
 
     saved = save_figure(fig, figures_dir, "pseudobulk_exploratory_trend", formats=("png", "svg"), dpi=300)
     plt.close(fig)
+    png_sha = _sha256_file(Path(saved["png"]))
+    svg_sha = _sha256_file(Path(saved["svg"]))
+    cats = ["Positive trend", "Negative trend"]
     return {
         "id": "pseudobulk_exploratory_trend",
         "title": f"Exploratory Expression Trend ({target_celltype}, No P-values)",
         "png": f"figures/{Path(saved['png']).name}",
         "svg": f"figures/{Path(saved['svg']).name}",
+        "png_sha256": png_sha,
+        "svg_sha256": svg_sha,
+        "vector_sha256": svg_sha,
         "source_table": "tables/pseudobulk_exploratory.csv",
+        "audit": {
+            "source_data": "tables/pseudobulk_exploratory.csv",
+            "source_is_private": False,
+            "clipped_significant_points": 0,
+            "plotted_color_categories": cats,
+            "legend_color_categories": cats,
+            "x_axis_units": ["log2_cpm_diff"],
+            "omitted_opposing_members": 0,
+        },
     }
 
 
@@ -2041,14 +2221,15 @@ def _plot_pathway_bubble(
     pw_df: pd.DataFrame,
     target_celltype: str,
     figures_dir: Path,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     apply_academic_style(font_size=10.0)
     top_pw = pw_df.head(12).iloc[::-1].copy()
     top_pw["neg_log10_q"] = -np.log10(pd.to_numeric(top_pw["padj"], errors="coerce").fillna(1.0).clip(lower=1e-20))
 
     fig, ax = plt.subplots(figsize=(7.2, max(4.0, 0.45 * len(top_pw) + 1.8)))
+    has_nes = bool(top_pw["nes"].notna().any())
     x_vals = top_pw["nes"].fillna(top_pw["neg_log10_q"]).astype(float)
-    x_label = "Normalized Enrichment Score (NES)" if top_pw["nes"].notna().any() else "-log10(BH-FDR)"
+    x_label = "Normalized Enrichment Score (NES)" if has_nes else "-log10(BH-FDR)"
     sizes = np.clip(top_pw["overlap_count"].astype(float) * 28.0, 40.0, 320.0)
     sc = ax.scatter(x_vals, range(len(top_pw)), s=sizes, c=top_pw["neg_log10_q"], cmap="viridis", edgecolors="#1B2631", linewidths=0.6)
     ax.set_yticks(range(len(top_pw)))
@@ -2062,12 +2243,26 @@ def _plot_pathway_bubble(
 
     saved = save_figure(fig, figures_dir, "pathway_enrichment_bubble", formats=("png", "svg"), dpi=300)
     plt.close(fig)
+    png_sha = _sha256_file(Path(saved["png"]))
+    svg_sha = _sha256_file(Path(saved["svg"]))
     return {
         "id": "pathway_enrichment_bubble",
         "title": f"Offline Pathway Enrichment ({target_celltype})",
         "png": f"figures/{Path(saved['png']).name}",
         "svg": f"figures/{Path(saved['svg']).name}",
+        "png_sha256": png_sha,
+        "svg_sha256": svg_sha,
+        "vector_sha256": svg_sha,
         "source_table": "tables/pathway_enrichment.csv",
+        "audit": {
+            "source_data": "tables/pathway_enrichment.csv",
+            "source_is_private": False,
+            "clipped_significant_points": 0,
+            "plotted_color_categories": ["-log10(BH-FDR)"],
+            "legend_color_categories": ["-log10(BH-FDR)"],
+            "x_axis_units": ["nes" if has_nes else "neg_log10_bh_fdr"],
+            "omitted_opposing_members": 0,
+        },
     }
 
 
@@ -2076,7 +2271,7 @@ def _plot_cross_patient_signature(
     target_celltype: str,
     min_patient_fraction: float,
     figures_dir: Path,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     apply_academic_style(font_size=10.0)
     passed_df = sig_df.loc[sig_df["selected"]]
     none_passed = passed_df.empty
@@ -2114,12 +2309,27 @@ def _plot_cross_patient_signature(
 
     saved = save_figure(fig, figures_dir, "signature_consistency", formats=("png", "svg"), dpi=300)
     plt.close(fig)
+    png_sha = _sha256_file(Path(saved["png"]))
+    svg_sha = _sha256_file(Path(saved["svg"]))
+    cat_label = "Exploratory candidates" if none_passed else "Consistent signature"
     return {
         "id": "signature_consistency",
         "title": meta_title,
         "png": f"figures/{Path(saved['png']).name}",
         "svg": f"figures/{Path(saved['svg']).name}",
+        "png_sha256": png_sha,
+        "svg_sha256": svg_sha,
+        "vector_sha256": svg_sha,
         "source_table": "tables/signature_genes.csv",
+        "audit": {
+            "source_data": "tables/signature_genes.csv",
+            "source_is_private": False,
+            "clipped_significant_points": 0,
+            "plotted_color_categories": [cat_label],
+            "legend_color_categories": [cat_label],
+            "x_axis_units": ["median_within_patient_log2fc"],
+            "omitted_opposing_members": 0,
+        },
     }
 
 
@@ -2129,6 +2339,30 @@ def _plot_cross_patient_signature(
 
 
 def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
+    # 前置真实组间推断显式分组硬门禁：传 --group-col 时必须同时传入互斥的 --control-group 与 --case-group
+    if args.group_col and _clean_str(args.group_col):
+        ctrl_clean = _clean_str(args.control_group)
+        case_clean = _clean_str(args.case_group)
+        if not ctrl_clean or not case_clean:
+            raise SingleCellError(
+                exit_code=EXIT_DATA,
+                error_code="EXPLICIT_GROUPS_REQUIRED",
+                reason=(
+                    f"指定 `--group-col {args.group_col}` 进行组间差异比较时，必须同时显式传入 `--control-group` 与 `--case-group`，"
+                    "严禁隐式自动挑选前两组。"
+                ),
+                suggestion="请显式补充 `--control-group <对照组>` 与 `--case-group <病例组>` 参数后重试。",
+                details={"group_col": args.group_col},
+            )
+        if ctrl_clean == case_clean:
+            raise SingleCellError(
+                exit_code=EXIT_DATA,
+                error_code="OVERLAPPING_GROUPS",
+                reason=f"指定的对照组（`{ctrl_clean}`）与病例组（`{case_clean}`）完全相同，严禁重叠分组比较。",
+                suggestion="请为 `--control-group` 与 `--case-group` 指定两个互斥的不同分组取值后重试。",
+                details={"group_col": args.group_col, "group_value": ctrl_clean},
+            )
+
     input_path = Path(args.input)
     meta_path = Path(args.metadata)
     out_dir = Path(args.output_dir)
