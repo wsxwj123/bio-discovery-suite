@@ -2000,16 +2000,21 @@ def test_10_validation_survival_covariate_ph_violation_and_penalizer_audit(
     signal = rng.normal(0.0, 1.0, size=n)
     cov_nonph = np.array([0] * 80 + [1] * 80, dtype=int)
 
-    # cov_nonph == 0：常规温和指数分布；cov_nonph == 1：一半极早期事件、一半极晚期事件 -> 剧烈交叉违反 PH
-    # 主特征 signal 独立且仅通过恒定比例系数微调，保持满足 PH 假设
-    os_months = np.zeros(n, dtype=float)
-    base_0 = rng.uniform(10.0, 35.0, size=80)
-    os_months[:80] = base_0 * np.exp(-0.25 * signal[:80])
-    base_1 = np.concatenate(
-        [rng.uniform(0.5, 3.0, size=40), rng.uniform(55.0, 95.0, size=40)]
-    )
-    os_months[80:] = base_1 * np.exp(-0.25 * signal[80:])
-    os_months = np.round(np.maximum(os_months, 0.2), 3)
+    # 采用精确分段常数风险模型逆变换采样（配 60 个月非信息性行政右删失）：
+    # t <= t0: h1(x, c) = h01 * exp(beta_x * x + gamma1 * c)
+    # t >  t0: h2(x, c) = h02 * exp(beta_x * x + gamma2 * c)
+    # 两段 beta_x 严格一致（主特征满足 PH），gamma1 > 0 与 gamma2 < 0 符号反转（cov_nonph 强烈违背 PH）
+    t0 = 15.0
+    h01, h02 = 0.012, 0.14
+    beta_x = 0.40
+    gamma1, gamma2 = 1.2, -1.2
+    exp_u = np.random.default_rng(20101).exponential(1.0, size=n)
+    lam1 = h01 * np.exp(beta_x * signal + gamma1 * cov_nonph)
+    lam2 = h02 * np.exp(beta_x * signal + gamma2 * cov_nonph)
+    cum_h1 = lam1 * t0
+    raw_t = np.where(exp_u <= cum_h1, exp_u / lam1, t0 + (exp_u - cum_h1) / lam2)
+    os_event = (raw_t <= 60.0).astype(int)
+    os_months = np.round(np.minimum(raw_t, 60.0), 3)
 
     mat_csv = _make_bulk_matrix(
         tmp_path / "cox_ph_mat.csv", samples, sig_genes + bg_genes, signal, set(sig_genes)
@@ -2020,7 +2025,7 @@ def test_10_validation_survival_covariate_ph_violation_and_penalizer_audit(
             "sample_id": samples,
             "patient_id": [f"P{i:03d}" for i in range(1, n + 1)],
             "os_months": os_months,
-            "os_event": [1] * n,
+            "os_event": os_event,
             "cov_nonph": cov_nonph,
         }
     ).to_csv(meta_ph, index=False)
