@@ -200,42 +200,51 @@ def fit_ols_with_hc3(
     else:
         xtx_inv_scaled = (Vt.T * (s_inv**2)) @ Vt
         xtx_inv = xtx_inv_scaled / np.outer(safe_scale, safe_scale)
-        s2 = rss / float(df_resid)
         beta = float(beta_vec[feature_idx])
-        var_beta = float(s2 * xtx_inv[feature_idx, feature_idx])
-        se = float(math.sqrt(max(var_beta, 0.0)))
-        t_crit = float(stats.t.ppf(0.975, df_resid))
-        if math.isfinite(se) and se > 0.0:
-            t_stat = beta / se
-            p_value = float(2.0 * stats.t.sf(abs(t_stat), df_resid))
-            ci_lower = float(beta - t_crit * se)
-            ci_upper = float(beta + t_crit * se)
-        elif rss <= 1e-24 and math.isfinite(beta) and abs(beta) > 1e-12:
-            p_value = 0.0
-            ci_lower = beta
-            ci_upper = beta
+        y_sq_sum = float(np.dot(y_c, y_c))
+        constant_outcome = bool(tss <= 1e-15 * max(1.0, y_sq_sum))
 
-        # 严格高杠杆保护：若 max_leverage >= 1 - 1e-8，绝不夹断 (1 - h_i)，HC3 全置 NaN
-        if not math.isfinite(max_leverage) or max_leverage >= 1.0 - leverage_tol:
+        if constant_outcome:
+            # 常量结局（含非零常数如 y=5.0）：阻断浮点舍入残留触发 se>0 噪声除法或 HC3 伪显著
+            se = 0.0
             hc3_valid = False
-            hc3_invalid_reason = "high_leverage_unit_hat"
+            hc3_invalid_reason = "constant_outcome"
         else:
-            denom = 1.0 - leverages
-            weights = (resid / denom) ** 2
-            meat_scaled = (X_scaled.T * weights) @ X_scaled
-            cov_hc3_scaled = xtx_inv_scaled @ meat_scaled @ xtx_inv_scaled
-            cov_hc3 = cov_hc3_scaled / np.outer(safe_scale, safe_scale)
-            hc3_var = float(cov_hc3[feature_idx, feature_idx])
-            if math.isfinite(hc3_var) and hc3_var > 0.0:
-                hc3_valid = True
-                hc3_se = float(math.sqrt(hc3_var))
-                t_hc3 = beta / hc3_se
-                hc3_p_value = float(2.0 * stats.t.sf(abs(t_hc3), df_resid))
-                hc3_ci_lower = float(beta - t_crit * hc3_se)
-                hc3_ci_upper = float(beta + t_crit * hc3_se)
-            else:
+            s2 = rss / float(df_resid)
+            var_beta = float(s2 * xtx_inv[feature_idx, feature_idx])
+            se = float(math.sqrt(max(var_beta, 0.0)))
+            t_crit = float(stats.t.ppf(0.975, df_resid))
+            if math.isfinite(se) and se > 0.0:
+                t_stat = beta / se
+                p_value = float(2.0 * stats.t.sf(abs(t_stat), df_resid))
+                ci_lower = float(beta - t_crit * se)
+                ci_upper = float(beta + t_crit * se)
+            elif rss <= 1e-24 and math.isfinite(beta) and abs(beta) > 1e-12:
+                p_value = 0.0
+                ci_lower = beta
+                ci_upper = beta
+
+            # 严格高杠杆保护：若 max_leverage >= 1 - 1e-8，绝不夹断 (1 - h_i)，HC3 全置 NaN
+            if not math.isfinite(max_leverage) or max_leverage >= 1.0 - leverage_tol:
                 hc3_valid = False
-                hc3_invalid_reason = "degenerate_hc3_variance"
+                hc3_invalid_reason = "high_leverage_unit_hat"
+            else:
+                denom = 1.0 - leverages
+                weights = (resid / denom) ** 2
+                meat_scaled = (X_scaled.T * weights) @ X_scaled
+                cov_hc3_scaled = xtx_inv_scaled @ meat_scaled @ xtx_inv_scaled
+                cov_hc3 = cov_hc3_scaled / np.outer(safe_scale, safe_scale)
+                hc3_var = float(cov_hc3[feature_idx, feature_idx])
+                if math.isfinite(hc3_var) and hc3_var > 0.0:
+                    hc3_valid = True
+                    hc3_se = float(math.sqrt(hc3_var))
+                    t_hc3 = beta / hc3_se
+                    hc3_p_value = float(2.0 * stats.t.sf(abs(t_hc3), df_resid))
+                    hc3_ci_lower = float(beta - t_crit * hc3_se)
+                    hc3_ci_upper = float(beta + t_crit * hc3_se)
+                else:
+                    hc3_valid = False
+                    hc3_invalid_reason = "degenerate_hc3_variance"
 
     return {
         "n": int(n),

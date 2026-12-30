@@ -1923,6 +1923,55 @@ def test_v020_review_p1_numerical_audit_grouping_and_sample_alignment(tmp_path: 
     assert int(mv_16["partial_spearman_df"]) == n_p16 - 2 - 1
 
 
+def test_v020_nonzero_constant_outcome_ols_and_prefix_collision_covariates(tmp_path: Path) -> None:
+    """白盒回归验证终审复核 2 处尾巴：非零常量结局 y=5.0 防伪显著 + 前缀碰撞协变量精确溯源。"""
+    # 1) 非零常量结局 y = np.full(30, 5.0)（多组随机种子）-> OLS p_value 与 HC3 统计量全部为 NaN
+    y_const5 = np.full(30, 5.0, dtype=np.float64)
+    for seed in (1, 7, 42, 99, 2026):
+        r = np.random.default_rng(seed)
+        X_rand = np.column_stack([np.ones(30), r.normal(size=30), r.normal(size=30)])
+        res = stats_core.fit_ols_with_hc3(y_const5, X_rand, feature_idx=1)
+        assert res["design_full_rank"] is True
+        assert res["hc3_valid"] is False
+        assert res["hc3_invalid_reason"] == "constant_outcome"
+        for k in ("p_value", "ci_lower", "ci_upper", "hc3_se", "hc3_ci_lower", "hc3_ci_upper", "hc3_p_value"):
+            assert math.isnan(res[k]), f"seed={seed} 非零常量结局 {k} 必须为 NaN，实际为 {res[k]}"
+
+    # 2) 前缀碰撞协变量 covariates=["stage", "stage_group"]：stage 为含 10 缺失单水平无效列，stage_group 有效
+    rng = np.random.default_rng(2027)
+    n = 45
+    sc = rng.normal(0.0, 1.0, size=n)
+    stage_group = ["Early"] * 22 + ["Late"] * 23
+    y_val = 12.0 + 3.2 * sc + np.where(np.array(stage_group) == "Late", 1.5, 0.0) + rng.normal(0, 0.5, size=n)
+    stage_single_with_na = ["Primary"] * 35 + [np.nan] * 10
+
+    pt_df = pd.DataFrame(
+        {
+            "patient_id": [f"P{i:02d}" for i in range(n)],
+            "signature_score": sc,
+            "score_group": np.where(sc >= np.median(sc), "High", "Low"),
+            "severity": y_val,
+            "stage": stage_single_with_na,
+            "stage_group": stage_group,
+        }
+    )
+    warns: list[str] = []
+    res_df, _, _, _ = val_mod._run_continuous(
+        pt_df,
+        endpoint_name="severity",
+        value_col="severity",
+        covariates=["stage", "stage_group"],
+        figures_dir=tmp_path / "figs_prefix_collision",
+        warnings_list=warns,
+    )
+    mv = res_df[res_df["model"] == "multivariate_linear"].iloc[0]
+    assert int(mv["n_patients"]) == n
+    assert bool(mv["partial_spearman_valid"]) is True
+    # Z = [intercept, stage_group_Late] -> rank(Z) = 2，df 必须为 n - 2 - 1 = 42（绝不因 stage 前缀碰撞丢掉 10 例）
+    assert int(mv["partial_spearman_df"]) == n - 3
+
+
+
 
 
 

@@ -1536,14 +1536,15 @@ def _compute_patient_scores(
 # ---------------------------------------------------------------------------
 
 
-def _prepare_covariates(
+def _prepare_covariates_with_sources(
     df: pd.DataFrame,
     covariate_names: list[str],
-) -> tuple[pd.DataFrame, list[str]]:
-    """将指定协变量编码为干净数值设计矩阵（剔除零方差常量列）。"""
+) -> tuple[pd.DataFrame, list[str], dict[str, str]]:
+    """将指定协变量编码为干净数值设计矩阵（剔除零方差常量列），并精确返回每个编码列对应的原始列名。"""
     if not covariate_names:
-        return pd.DataFrame(index=df.index), []
+        return pd.DataFrame(index=df.index), [], {}
     pieces: list[pd.DataFrame] = []
+    col_to_source: dict[str, str] = {}
     for col in covariate_names:
         real_col = _detect_col(df, col, (col,))
         assert real_col is not None
@@ -1554,15 +1555,28 @@ def _prepare_covariates(
             non_missing_cnt >= 3 and int(num.notna().sum()) >= max(3, int(math.ceil(0.8 * non_missing_cnt)))
         ):
             pieces.append(pd.DataFrame({real_col: num}, index=df.index))
+            col_to_source[real_col] = real_col
         else:
             clean_cat = ser.map(lambda x: _clean_str(x) or np.nan)
             dummies = pd.get_dummies(clean_cat, prefix=real_col, drop_first=True, dtype=float)
             # 缺失行置为 NaN 以便完整病例统计准确
             dummies.loc[clean_cat.isna(), :] = np.nan
+            for dcol in dummies.columns:
+                col_to_source[str(dcol)] = real_col
             pieces.append(dummies)
     cov_df = pd.concat(pieces, axis=1) if pieces else pd.DataFrame(index=df.index)
     valid_cols = [c for c in cov_df.columns if cov_df[c].dropna().nunique() >= 2]
-    return cov_df[valid_cols], valid_cols
+    valid_sources = {c: col_to_source[c] for c in valid_cols if c in col_to_source}
+    return cov_df[valid_cols], valid_cols, valid_sources
+
+
+def _prepare_covariates(
+    df: pd.DataFrame,
+    covariate_names: list[str],
+) -> tuple[pd.DataFrame, list[str]]:
+    """将指定协变量编码为干净数值设计矩阵（剔除零方差常量列）。"""
+    cov_df, valid_cols, _ = _prepare_covariates_with_sources(df, covariate_names)
+    return cov_df, valid_cols
 
 
 def _apply_separate_bh_fdr(
@@ -2251,7 +2265,7 @@ def _run_continuous(
         "reason": "未指定协变量，仅执行 Spearman 相关与单因素线性回归。",
     }
     if covariates:
-        cov_df, cov_cols = _prepare_covariates(work, covariates)
+        cov_df, cov_cols, cov_source_map = _prepare_covariates_with_sources(work, covariates)
         n_predictors = 1 + len(cov_cols)
         mv_data = pd.concat([work[["_val", "signature_score"]], cov_df], axis=1).dropna()
         spp = len(mv_data) / float(max(n_predictors, 1))
@@ -2282,16 +2296,10 @@ def _run_continuous(
                     "（常见于单例哑变量导致 h_i=1 使 HC3 分母为零），已将 hc3_valid 置为 False 且将 HC3 统计量置为 NaN。"
                 )
 
-            # 仅传入实际进入多因素 OLS 编码矩阵 cov_cols 的原始协变量列，确保偏 Spearman 与 OLS 样本集完全同源
-            cov_col_set = set(cov_cols)
-            active_raw_cov_cols: list[str] = []
-            for c in covariates:
-                rc = _detect_col(work, c, (c,))
-                if rc is None:
-                    continue
-                if rc in cov_col_set or any(ec.startswith(f"{rc}_") for ec in cov_col_set):
-                    if rc not in active_raw_cov_cols:
-                        active_raw_cov_cols.append(rc)
+            # 按编码列到原始列名的精确映射提取活跃协变量，严禁前缀猜测以防同名/前缀碰撞导致样本集不同源
+            active_raw_cov_cols = list(
+                dict.fromkeys(cov_source_map[c] for c in cov_cols if c in cov_source_map)
+            )
             ps_res = approx_partial_spearman(
                 x_mv,
                 y_mv,
