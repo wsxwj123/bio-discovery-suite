@@ -268,6 +268,16 @@ def _apply_sorting_audit_to_capabilities(
         )
 
 
+def _derive_scientific_clearance(cell_sorting_audit: dict[str, Any]) -> str:
+    """将单细胞分选腔室核查结果映射为明确的科研放行状态。"""
+    status = str(cell_sorting_audit.get("recommendation_status") or "").strip().lower()
+    if status == "incompatible_compartment":
+        return "blocked_incompatible_compartment"
+    if status == "standard":
+        return "cleared"
+    return "exploratory_only"
+
+
 def _compute_group_value_counts(series: pd.Series) -> dict[str, int]:
     """完整统计分组列全部唯一值频数（含 NA/Other/Unknown），空值统一归入 'NA'。"""
     counts: dict[str, int] = {}
@@ -1117,10 +1127,12 @@ def _query_online_sources(query: str, sources: list[str], organism: str) -> list
             for gid in id_list:
                 records.append(
                     {
+                        "record_type": "study_hit",
                         "cohort_id": f"GDS_{gid}",
-                        "sample_id": f"GDS_{gid}",
-                        "patient_id": f"GDS_{gid}",
-                        "submitter_id": f"GDS_{gid}",
+                        "study_id": f"GDS_{gid}",
+                        "sample_id": "",
+                        "patient_id": "",
+                        "submitter_id": "",
                         "data_type": "geo_online_hit",
                         "source_note": "NCBI_GEO_esearch",
                         "_row_source": "NCBI_GEO_esearch",
@@ -1149,10 +1161,12 @@ def _query_online_sources(query: str, sources: list[str], organism: str) -> list
                 if q_lower in pid.lower() or q_lower in name.lower():
                     records.append(
                         {
+                            "record_type": "study_hit",
                             "cohort_id": pid,
-                            "sample_id": pid,
-                            "patient_id": pid,
-                            "submitter_id": pid,
+                            "study_id": pid,
+                            "sample_id": "",
+                            "patient_id": "",
+                            "submitter_id": "",
                             "data_type": "gdc_project_hit",
                             "source_note": "GDC_API_projects",
                             "_row_source": "GDC_API_projects",
@@ -1227,6 +1241,7 @@ def cmd_screen(args: argparse.Namespace) -> int:
     all_ambiguities: list[dict[str, Any]] = []
     global_unique_patients: set[str] = set()
     has_any_scrna_cohort = False
+    merged_sorting_warnings: list[str] = []
 
     cell_sorting_audit, raw_sorting_warnings = _evaluate_cell_sorting_audit(
         getattr(args, "cell_sorting", "unknown"),
@@ -1269,13 +1284,51 @@ def cmd_screen(args: argparse.Namespace) -> int:
         if is_scrna_cohort:
             has_any_scrna_cohort = True
 
+        # 逐队列独立分选策略解析（优先读取该队列记录中的显式字段，无则回退 CLI 参数）
+        def _first_nonempty(
+            field_name: str,
+            fallback: str,
+            *,
+            _recs: list[dict[str, Any]] = recs,
+        ) -> str:
+            for rec_item in _recs:
+                v = _clean_str(rec_item.get(field_name))
+                if v:
+                    return v
+            return fallback
+
+        cohort_has_explicit_sorting = any(
+            bool(_clean_str(rec_item.get(fn)))
+            for rec_item in recs
+            for fn in ("cell_sorting", "sequencing_material", "sorting_evidence", "target_compartment")
+        )
+        cohort_sorting_audit, cohort_sorting_warnings = _evaluate_cell_sorting_audit(
+            _first_nonempty("cell_sorting", getattr(args, "cell_sorting", "unknown")),
+            _first_nonempty("sequencing_material", getattr(args, "sequencing_material", "unknown")),
+            _first_nonempty("sorting_evidence", getattr(args, "sorting_evidence", "")),
+            _first_nonempty("target_compartment", getattr(args, "target_compartment", "any")),
+        )
+        if is_scrna_cohort or explicit_sorting_args or cohort_has_explicit_sorting:
+            for w in cohort_sorting_warnings:
+                if w not in merged_sorting_warnings:
+                    merged_sorting_warnings.append(w)
+
         has_any_outcome = False
         cohort_ambiguities: list[dict[str, Any]] = []
+        study_hit_count = 0
 
         for r in recs:
             dt = _clean_str(r.get("data_type"))
             if dt:
                 data_types.add(dt)
+            is_study_hit = (
+                _clean_str(r.get("record_type")).lower() == "study_hit"
+                or dt.lower() in {"geo_online_hit", "gdc_project_hit"}
+            )
+            if is_study_hit:
+                study_hit_count += 1
+                continue
+
             sid = _clean_str(r.get("sample_id")) or _clean_str(r.get("submitter_id"))
             pid, rule, pid_ambig = resolve_patient_id(
                 r.get("patient_id", ""),
@@ -1402,12 +1455,19 @@ def cmd_screen(args: argparse.Namespace) -> int:
 
         unique_matrix_units = len(seen_hashes) if matrix_record_count > 0 else 0
         capabilities = _infer_capabilities(data_types, len(patients_set), has_any_outcome)
-        _apply_sorting_audit_to_capabilities(capabilities, cell_sorting_audit)
+        _apply_sorting_audit_to_capabilities(capabilities, cohort_sorting_audit)
         all_ambiguities.extend(cohort_ambiguities)
+        cohort_record_type = "study_hit" if (study_hit_count > 0 and study_hit_count == len(recs)) else "sample"
+        cohort_clearance = (
+            _derive_scientific_clearance(cohort_sorting_audit)
+            if (is_scrna_cohort or explicit_sorting_args or cohort_has_explicit_sorting)
+            else "cleared"
+        )
 
         cohort_results.append(
             {
                 "cohort_id": cohort_id,
+                "record_type": cohort_record_type,
                 "data_types": sorted(data_types),
                 "initial_records": len(recs),
                 "initial_matrix_units": unique_matrix_units,
@@ -1420,6 +1480,8 @@ def cmd_screen(args: argparse.Namespace) -> int:
                 "patient_id_rules": sorted(set(patient_rules.values())),
                 "multi_stage_patients": multi_stage_patients,
                 "matrix_units": list(seen_hashes.values()),
+                "cell_sorting_audit": cohort_sorting_audit,
+                "scientific_clearance": cohort_clearance,
                 "capabilities": capabilities,
                 "ambiguity_count": len(cohort_ambiguities),
                 "has_ambiguity": len(cohort_ambiguities) > 0,
@@ -1430,7 +1492,9 @@ def cmd_screen(args: argparse.Namespace) -> int:
         pid for pid, cset in patient_to_cohorts.items() if len(cset) > 1
     )
     sorting_warnings = (
-        raw_sorting_warnings if (has_any_scrna_cohort or explicit_sorting_args) else []
+        merged_sorting_warnings
+        if merged_sorting_warnings
+        else (raw_sorting_warnings if (has_any_scrna_cohort or explicit_sorting_args) else [])
     )
 
     screening_result = {
@@ -1453,6 +1517,7 @@ def cmd_screen(args: argparse.Namespace) -> int:
     agent_cohorts = [
         {
             "cohort_id": c["cohort_id"],
+            "record_type": c["record_type"],
             "data_types": c["data_types"],
             "initial_records": c["initial_records"],
             "initial_matrix_units": c["initial_matrix_units"],
@@ -1463,6 +1528,8 @@ def cmd_screen(args: argparse.Namespace) -> int:
             "unique_patients": c["unique_patients"],
             "patient_id_rules": c["patient_id_rules"],
             "multi_stage_patient_count": len(c["multi_stage_patients"]),
+            "cell_sorting_audit": c["cell_sorting_audit"],
+            "scientific_clearance": c["scientific_clearance"],
             "capabilities": c["capabilities"],
             "ambiguity_count": c["ambiguity_count"],
             "has_ambiguity": c["has_ambiguity"],
@@ -2920,6 +2987,12 @@ def cmd_qc(args: argparse.Namespace) -> int:
         getattr(args, "sorting_evidence", ""),
         getattr(args, "target_compartment", "any"),
     )
+    explicit_sorting_args = (
+        cell_sorting_audit["cell_sorting"] != "unknown"
+        or cell_sorting_audit["sequencing_material"] != "unknown"
+        or bool(cell_sorting_audit["sorting_evidence"])
+        or cell_sorting_audit["target_compartment"] != "any"
+    )
     qc_body["cell_sorting_audit"] = cell_sorting_audit
     if purpose == "scrna" and sorting_warnings:
         existing_warnings = list(qc_body.get("warnings", []))
@@ -2927,6 +3000,13 @@ def cmd_qc(args: argparse.Namespace) -> int:
             if w not in existing_warnings:
                 existing_warnings.append(w)
         qc_body["warnings"] = existing_warnings
+
+    if purpose == "scrna" or explicit_sorting_args:
+        scientific_clearance = _derive_scientific_clearance(cell_sorting_audit)
+    elif qc_body.get("batch_completely_confounded"):
+        scientific_clearance = "exploratory_only"
+    else:
+        scientific_clearance = "cleared"
 
     group_value_counts: dict[str, int] | None = None
     if group_col and group_col in meta_df.columns:
@@ -2937,12 +3017,16 @@ def cmd_qc(args: argparse.Namespace) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     qc_report = {
         "ok": True,
+        "execution_ok": True,
+        "scientific_clearance": scientific_clearance,
         "schema_version": "1.0",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         **qc_body,
     }
     agent_summary: dict[str, Any] = {
         "ok": True,
+        "execution_ok": True,
+        "scientific_clearance": scientific_clearance,
         "schema_version": "1.0",
         "purpose": purpose,
         "unique_patients": qc_body.get("unique_patients"),
@@ -2958,10 +3042,15 @@ def cmd_qc(args: argparse.Namespace) -> int:
     if group_value_counts is not None:
         agent_summary["group_value_counts"] = group_value_counts
 
+    clearance_md_labels = {
+        "cleared": "脚本执行完成；科研放行状态：**通过（cleared）**",
+        "exploratory_only": "脚本执行完成；科研放行状态：**仅限探索性参考（exploratory_only）**",
+        "blocked_incompatible_compartment": "脚本执行完成；科研放行状态：**已阻断·分选腔室不兼容（blocked_incompatible_compartment）**",
+    }
     md_lines = [
         f"# 数据质量体检报告（用途：{purpose}）",
         "",
-        "- 体检结论：**通过（放行进入下一步分析）**",
+        f"- 体检结论：{clearance_md_labels.get(scientific_clearance, scientific_clearance)}",
         f"- 有效独立患者数：**{qc_body.get('unique_patients', '未统计')}**",
     ]
     if "n_genes" in qc_body:
