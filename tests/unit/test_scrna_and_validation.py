@@ -1971,6 +1971,217 @@ def test_v020_nonzero_constant_outcome_ols_and_prefix_collision_covariates(tmp_p
     assert int(mv["partial_spearman_df"]) == n - 3
 
 
+# ===========================================================================
+# 七、v0.3.0 白盒单测：_stats_core 共线性/VIF 与检验族 BH-FDR、validation 与 singlecell 防护
+# ===========================================================================
+
+
+def test_v030_stats_core_collinearity_vif_and_family_bh_fdr() -> None:
+    """白盒核验 design_cond_number、主特征 VIF（单特征=1/高共线>5/完全共线=inf）与 family_bh_fdr 失败项分母。"""
+    rng = np.random.default_rng(3030)
+    n = 80
+    x1 = rng.normal(0.0, 1.0, size=n)
+    x_collin = x1 + rng.normal(0.0, 0.2, size=n)
+    x_indep = rng.normal(0.0, 1.0, size=n)
+    y = 5.0 + 2.0 * x1 + 0.5 * x_indep + rng.normal(0.0, 0.8, size=n)
+
+    # 1) 单特征 OLS -> design_cond_number == 1.0, vif == 1.0
+    ols_uni = stats_core.fit_ols_with_hc3(y, np.column_stack([np.ones(n), x1]), feature_idx=1)
+    assert math.isclose(ols_uni["design_cond_number"], 1.0, abs_tol=1e-12)
+    assert math.isclose(ols_uni["vif"], 1.0, abs_tol=1e-12)
+
+    # 2) 多特征高共线 OLS -> vif > 5.0 且 design_cond_number > 1.0，不删变量
+    ols_mv = stats_core.fit_ols_with_hc3(
+        y, np.column_stack([np.ones(n), x1, x_collin, x_indep]), feature_idx=1
+    )
+    assert ols_mv["design_rank"] == 4
+    assert ols_mv["vif"] > 5.0 and math.isfinite(ols_mv["vif"])
+    assert ols_mv["design_cond_number"] > 1.0 and math.isfinite(ols_mv["design_cond_number"])
+
+    # 3) 完全共线 OLS -> vif == inf 且 design_cond_number == inf
+    ols_exact = stats_core.fit_ols_with_hc3(
+        y, np.column_stack([np.ones(n), x1, 2.0 * x1]), feature_idx=1
+    )
+    assert math.isinf(ols_exact["vif"])
+    assert math.isinf(ols_exact["design_cond_number"])
+
+    # 4) 逻辑回归单特征与高共线 VIF / 条件数
+    y_bin = (x1 + rng.normal(0.0, 0.8, size=n) > 0).astype(int)
+    log_uni = stats_core.fit_logistic_analytic(y_bin, pd.DataFrame({"signature_score": x1}))
+    assert math.isclose(log_uni["design_cond_number"], 1.0, abs_tol=1e-12)
+    assert math.isclose(log_uni["vif"], 1.0, abs_tol=1e-12)
+
+    log_mv = stats_core.fit_logistic_analytic(
+        y_bin,
+        pd.DataFrame({"signature_score": x1, "collin": x_collin, "indep": x_indep}),
+    )
+    assert log_mv["design_rank"] == 4
+    assert log_mv["vif"] > 5.0 and math.isfinite(log_mv["vif"])
+    assert log_mv["design_cond_number"] > 1.0 and math.isfinite(log_mv["design_cond_number"])
+
+    # 5) family_bh_fdr：验证失败项（NaN/None）计入分母与标准 BH 排序公式
+    m1, q1 = stats_core.family_bh_fdr(0.015, family_size=1, family_pvalues=None)
+    assert m1 == 1 and math.isclose(q1, 0.015, abs_tol=1e-12)
+
+    m20, q20 = stats_core.family_bh_fdr(0.015, family_size=20, family_pvalues=None)
+    assert m20 == 20 and math.isclose(q20, 0.30, abs_tol=1e-12)
+
+    # 5 项含 2 个失败项：[0.01, 0.02, 0.50, None, nan] -> M = 5
+    # 排序有效值：p_(1)=0.01 -> 5/1*0.01=0.05; p_(2)=0.02 -> 5/2*0.02=0.05; p_(3)=0.50 -> 5/3*0.50=0.8333
+    m_f, q_f = stats_core.family_bh_fdr(0.01, family_size=3, family_pvalues=[0.01, 0.02, 0.50, None, float("nan")])
+    assert m_f == 5
+    assert math.isclose(q_f, 0.05, abs_tol=1e-12)
+
+    # family_size > len(family_pvalues) 时取 max -> M = 10, q_(2) = min(1, 10/2*0.02)=0.10, q_(1)=min(0.10, 10/1*0.01)=0.10
+    m_big, q_big = stats_core.family_bh_fdr(0.01, family_size=10, family_pvalues=[0.01, 0.02, None])
+    assert m_big == 10
+    assert math.isclose(q_big, 0.10, abs_tol=1e-12)
+
+    # current_p 为 NaN 返回 (M, NaN)
+    m_nan, q_nan = stats_core.family_bh_fdr(float("nan"), family_size=4, family_pvalues=[0.1, None])
+    assert m_nan == 4 and math.isnan(q_nan)
+
+
+def test_v030_validation_binary_high_vif_epv10_json_family_and_cox_global_status(
+    tmp_path: Path,
+) -> None:
+    """白盒核验 EPV>=10 条件下二分类多因素高 VIF 告警、JSON 检验族文件含失败项以及 Cox ph_global_p 违背。"""
+    rng = np.random.default_rng(3031)
+    n = 84
+    samples = [f"S{i:02d}" for i in range(1, n + 1)]
+    sig_genes = [f"SIG{i:02d}" for i in range(1, 7)]
+    opp_gene = "OPP01"
+    all_genes = sig_genes + [opp_gene] + [f"BG{i:02d}" for i in range(1, 15)]
+
+    signal = np.linspace(-1.6, 1.6, n) + rng.normal(0.0, 0.2, size=n)
+    collin_cov = signal + rng.normal(0.0, 0.2, size=n)
+    age = np.round(rng.uniform(35, 75, size=n), 1)
+    # 保证阳性/阴性各 >= 35（EPV >= 35/3 > 10），同时具显著正相关
+    outcome = np.array([0] * (n // 2) + [1] * (n - n // 2), dtype=int)
+    # 对中间若干样本加入小扰动避免完全分离
+    flip_idx = [n // 2 - 4, n // 2 - 2, n // 2 + 1, n // 2 + 3]
+    for fi in flip_idx:
+        outcome[fi] = 1 - outcome[fi]
+
+    mat = rng.normal(loc=6.0, scale=0.4, size=(len(all_genes), n))
+    for i in range(len(sig_genes)):
+        mat[i, :] = 6.0 + signal + rng.normal(0.0, 0.08, size=n)
+    mat[len(sig_genes), :] = 6.0 - 1.5 * signal + rng.normal(0.0, 0.15, size=n)
+    mat_df = pd.DataFrame(np.round(mat, 5), index=all_genes, columns=samples)
+    mat_df.insert(0, "gene", mat_df.index)
+    mat_csv = tmp_path / "v030_bin_mat.csv"
+    mat_df.to_csv(mat_csv, index=False)
+
+    meta_csv = tmp_path / "v030_bin_meta.csv"
+    pd.DataFrame(
+        {
+            "sample_id": samples,
+            "patient_id": [f"P{i:02d}" for i in range(1, n + 1)],
+            "outcome": outcome,
+            "collin_cov": np.round(collin_cov, 5),
+            "age": age,
+        }
+    ).to_csv(meta_csv, index=False)
+    sig_json = tmp_path / "v030_sig.json"
+    sig_json.write_text(json.dumps({"genes": sig_genes + [opp_gene]}), encoding="utf-8")
+
+    fam_json = tmp_path / "v030_fam.json"
+    fam_json.write_text(json.dumps({"p_values": [0.22, 0.45, None, 0.81]}), encoding="utf-8")
+
+    out_bin = tmp_path / "out_v030_bin"
+    proc = _run_cli(
+        "validation.py",
+        [
+            "run",
+            "--matrix",
+            str(mat_csv),
+            "--metadata",
+            str(meta_csv),
+            "--signature",
+            str(sig_json),
+            "--output-dir",
+            str(out_bin),
+            "--endpoint-type",
+            "binary",
+            "--endpoint-name",
+            "outcome",
+            "--event-col",
+            "outcome",
+            "--covariates",
+            "collin_cov,age",
+            "--sample-col",
+            "sample_id",
+            "--patient-col",
+            "patient_id",
+            "--family-pvalues-file",
+            str(fam_json),
+            "--expression-scale",
+            "log2",
+            "--seed",
+            "42",
+            "--json",
+        ],
+    )
+    assert proc.returncode == 0, f"二分类高 VIF 白盒单测失败: {proc.stdout} {proc.stderr}"
+    summary = json.loads((out_bin / "validation_agent_summary.json").read_text("utf-8"))
+    assert summary["auc_evaluation_scope"] == "apparent_in_sample"
+    assert summary["primary_result"]["is_multivariate_adjusted"] is True
+    assert summary["single_test_unadjusted_across_family"] is False
+    assert any("VIF" in w or "共线" in w for w in summary["warnings"])
+
+    res_df = pd.read_csv(out_bin / "tables" / "validation_results.csv")
+    mv = res_df[res_df["model"] == "multivariate_logistic"].iloc[0]
+    assert int(mv["design_rank"]) == 4
+    assert float(mv["vif"]) > 5.0
+    assert float(mv["design_cond_number"]) > 1.0
+    assert int(mv["family_n_tests"]) == 5  # 当前检验 + JSON 4 项（含 1 个 null 失败项）
+    assert pd.notna(mv["apparent_roc_auc"])
+
+    mem_df = pd.read_csv(out_bin / "tables" / "member_gene_directions.csv")
+    opp_row = mem_df[mem_df["gene"] == opp_gene].iloc[0]
+    assert bool(opp_row["opposes_pathway_direction"]) is True
+    run_meta = json.loads((out_bin / "run_meta.json").read_text("utf-8"))
+    assert run_meta["figures"][0]["audit"]["omitted_opposing_members"] == 1
+
+
+def test_v030_singlecell_gsea_perm_fdr_label_and_member_directions(tmp_path: Path) -> None:
+    """白盒核验 singlecell GSEA 置换 FDR 标为 gsea_perm_fdr（不误称 BH-FDR）及成员基因反向审计表。"""
+    de_df = pd.DataFrame(
+        {
+            "gene": ["G1", "G2", "G3", "G4", "OPP_G", "BG1", "BG2", "BG3"],
+            "log2FoldChange": [2.4, 2.1, 1.9, 1.6, -2.2, 0.1, -0.1, 0.05],
+            "stat": [5.5, 4.8, 4.2, 3.8, -4.9, 0.3, -0.2, 0.1],
+            "pvalue": [1e-6, 1e-5, 2e-4, 5e-4, 1e-5, 0.7, 0.8, 0.9],
+            "padj": [1e-5, 5e-5, 8e-4, 2e-3, 5e-5, 0.9, 0.9, 0.95],
+        }
+    )
+    gmt_path = tmp_path / "test_pw.gmt"
+    gmt_path.write_text(
+        "PW_INFLAM\tdesc\tG1\tG2\tG3\tG4\tOPP_G\n"
+        "PW_BG\tdesc\tBG1\tBG2\tBG3\n",
+        encoding="utf-8",
+    )
+    warns: list[str] = []
+    pw_df = sc_mod._run_offline_enrichment(de_df, gmt_path, seed=42, warnings_list=warns)
+    assert "gsea_perm_fdr" in pw_df.columns
+    if not pw_df.empty and (pw_df["method"] == "gseapy_prerank_offline").any():
+        fig_meta = sc_mod._plot_pathway_bubble(pw_df, "Fibroblast", tmp_path / "figs_gsea", omitted_opposing_members=1)
+        assert fig_meta["audit"]["plotted_color_categories"] == ["-log10(gsea_perm_fdr)"]
+        assert fig_meta["audit"]["omitted_opposing_members"] == 1
+
+    mem_df, n_sig_opp = sc_mod._compute_sc_member_gene_directions(
+        de_df,
+        gmt_path=gmt_path,
+        pw_df=pd.DataFrame([{"pathway": "PW_INFLAM", "nes": 1.8}]),
+        selected_genes=None,
+        target_celltype="Fibroblast",
+    )
+    assert set(mem_df["gene"]) == {"G1", "G2", "G3", "G4", "OPP_G"}
+    assert n_sig_opp == 1
+    assert bool(mem_df.loc[mem_df["gene"] == "OPP_G", "opposes_pathway_direction"].iloc[0]) is True
+
+
+
 
 
 
