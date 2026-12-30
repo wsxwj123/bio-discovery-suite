@@ -1668,6 +1668,8 @@ def _compute_cox_ph_diagnostics(
     *,
     proportional_hazard_test: Any,
     TimeTransformers: Any,
+    warnings_list: list[str] | None = None,
+    model_label: str = "Cox 回归",
 ) -> dict[str, Any]:
     """计算逐项 Schoenfeld PH 检验、ph_status 分类与真实 Grambsch-Therneau 联合得分全局检验 P 值。"""
     with warnings.catch_warnings():
@@ -1702,6 +1704,7 @@ def _compute_cox_ph_diagnostics(
 
     # 真实 Grambsch-Therneau 联合得分全局 PH 检验：T_global = u^T (d * V)^(-1) u / sum((g - g_bar)^2) ~ chi2(df)
     ph_global_p = float("nan")
+    ph_global_error = ""
     try:
         param_names = list(cph.params_.index)
         scaled_resids = cph.compute_residuals(df, kind="scaled_schoenfeld")
@@ -1722,8 +1725,14 @@ def _compute_cox_ph_diagnostics(
                 t_global = float((u @ cov_pinv @ u) / denom)
                 if math.isfinite(t_global):
                     ph_global_p = float(stats.chi2.sf(max(t_global, 0.0), df=df_global))
-    except Exception:
+    except Exception as exc:
         ph_global_p = float("nan")
+        ph_global_error = f"{type(exc).__name__}: {exc}"
+        if warnings_list is not None:
+            warnings_list.append(
+                f"全局比例风险检验异常提醒：{model_label} 联合得分全局 PH 计算失败（{ph_global_error}），"
+                "ph_global_p 已置 NaN，请结合逐项 PH 检验与 Schoenfeld 残差图复核。"
+            )
 
     return {
         "ph_pvalue": round(ph_min_term_p, 4) if math.isfinite(ph_min_term_p) else np.nan,
@@ -1731,6 +1740,7 @@ def _compute_cox_ph_diagnostics(
         "ph_min_term_p": ph_min_term_p,
         "ph_global_p": ph_global_p,
         "ph_status": ph_status,
+        "ph_global_error": ph_global_error,
     }
 
 
@@ -1804,7 +1814,15 @@ def _run_time_to_event(
         uni_df,
         proportional_hazard_test=proportional_hazard_test,
         TimeTransformers=TimeTransformers,
+        warnings_list=warnings_list,
+        model_label="单因素 Cox 回归",
     )
+    if ph_uni["ph_status"] != "ok":
+        warnings_list.append(
+            f"比例风险假设违背提醒：单因素 Cox 检验状态为 `{ph_uni['ph_status']}`"
+            f"（ph_min_term_p={ph_uni['ph_min_term_p']:.4g}，ph_global_p={ph_uni['ph_global_p']:.4g}），"
+            "请谨慎解读恒定 HR 假设或改用分层/时变模型复核。"
+        )
 
     rows: list[dict[str, Any]] = [
         {
@@ -1865,6 +1883,8 @@ def _run_time_to_event(
                 mv_data,
                 proportional_hazard_test=proportional_hazard_test,
                 TimeTransformers=TimeTransformers,
+                warnings_list=warnings_list,
+                model_label="多因素 Cox 回归",
             )
             if ph_mv["ph_status"] != "ok":
                 warnings_list.append(
@@ -2262,12 +2282,20 @@ def _run_continuous(
                     "（常见于单例哑变量导致 h_i=1 使 HC3 分母为零），已将 hc3_valid 置为 False 且将 HC3 统计量置为 NaN。"
                 )
 
-            raw_cov_resolved = [_detect_col(work, c, (c,)) for c in covariates]
-            raw_cov_cols = [c for c in raw_cov_resolved if c is not None]
+            # 仅传入实际进入多因素 OLS 编码矩阵 cov_cols 的原始协变量列，确保偏 Spearman 与 OLS 样本集完全同源
+            cov_col_set = set(cov_cols)
+            active_raw_cov_cols: list[str] = []
+            for c in covariates:
+                rc = _detect_col(work, c, (c,))
+                if rc is None:
+                    continue
+                if rc in cov_col_set or any(ec.startswith(f"{rc}_") for ec in cov_col_set):
+                    if rc not in active_raw_cov_cols:
+                        active_raw_cov_cols.append(rc)
             ps_res = approx_partial_spearman(
                 x_mv,
                 y_mv,
-                work.loc[mv_data.index, raw_cov_cols],
+                work.loc[mv_data.index, active_raw_cov_cols],
             )
             if not ps_res["valid"]:
                 warnings_list.append(

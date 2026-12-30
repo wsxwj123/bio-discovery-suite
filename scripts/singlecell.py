@@ -545,6 +545,8 @@ def _read_10x_dir_sparse(dir_path: Path, matrix_id: str) -> ad.AnnData:
     opener = gzip.open if mtx_file.suffix.lower() == ".gz" else open
     with opener(mtx_file, "rb") as fh:
         mat = scipy_io.mmread(fh)
+    # 入口同步校验 10x 原始矩阵非负整数计数（拒绝负值、NaN/Inf 及显著小数）
+    _validate_raw_counts_matrix(mat, f"10x matrix ({matrix_id})")
     # 10x 规范为 genes × cells，转置为 cells × genes 的稀疏 CSR
     x_csr = sparse.csr_matrix(mat.T, dtype=np.float32)
 
@@ -1671,9 +1673,12 @@ def _run_pseudobulk_de(
             details={"group_col": group_col, "group_value": ctrl},
         )
 
-    # 统计组列全部唯一值分布，并自动排除未列入 {ctrl, case} 的其他分组（如首位 Unknown/Other/NA）
-    all_group_series = adata.obs[group_col].astype(str).str.strip().replace("", "NA")
-    sub_group_series = sub.obs[group_col].astype(str).str.strip().replace("", "NA")
+    # 统一清洗分组列：缺失值归为 "NA" 并去除首尾空白，计数统计与聚合匹配使用同一结果
+    def _clean_group_series(series: pd.Series) -> pd.Series:
+        return series.map(lambda v: "NA" if pd.isna(v) else (str(v).strip() or "NA"))
+
+    all_group_series = _clean_group_series(adata.obs[group_col])
+    sub_group_series = _clean_group_series(sub.obs[group_col])
     group_value_counts_cells = {str(k): int(v) for k, v in all_group_series.value_counts(dropna=False).items()}
     target_group_value_counts_cells = {str(k): int(v) for k, v in sub_group_series.value_counts(dropna=False).items()}
     selected_group_set = {ctrl, case}
@@ -1698,7 +1703,7 @@ def _run_pseudobulk_de(
     _validate_raw_counts_matrix(counts_csr, 'layers["counts"]')
     genes = sub.var_names.astype(str).tolist()
     patients_arr = sub.obs[patient_col].astype(str).values
-    groups_arr = sub.obs[group_col].astype(str).values
+    groups_arr = sub_group_series.to_numpy(dtype=str)
 
     # 关键防错：按 (patient_id, group) 聚合原始整数计数，严禁把同一患者跨组的配对细胞静默混并
     pb_rows: list[np.ndarray] = []
@@ -2179,23 +2184,36 @@ def _plot_exploratory_trend(
     case: str,
     figures_dir: Path,
 ) -> dict[str, Any]:
+    from matplotlib.patches import Patch
+
     apply_academic_style(font_size=10.0)
     top_df = exp_df.head(15).iloc[::-1]
+    vals = top_df["log2_fold_change_trend"].astype(float)
 
     fig, ax = plt.subplots(figsize=(6.8, 5.0))
-    colors = [HIGH_LOW_COLORS["high"] if v >= 0 else HIGH_LOW_COLORS["low"] for v in top_df["log2_fold_change_trend"]]
-    ax.barh(top_df["gene"].astype(str), top_df["log2_fold_change_trend"].astype(float), color=colors, alpha=0.85)
+    colors = [HIGH_LOW_COLORS["high"] if v >= 0 else HIGH_LOW_COLORS["low"] for v in vals]
+    ax.barh(top_df["gene"].astype(str), vals, color=colors, alpha=0.85)
     ax.axvline(0.0, color="#2C3E50", linewidth=0.9)
     ax.set_xlabel(f"log2(CPM+1) Mean Difference ({case} - {ctrl})")
     ax.set_ylabel("Top Variable Genes")
     ax.set_title(f"Exploratory Trend Only — No Group P-values ({target_celltype})")
+
+    plotted_cats: list[str] = []
+    legend_handles: list[Patch] = []
+    if bool((vals >= 0).any()):
+        plotted_cats.append("Positive trend")
+        legend_handles.append(Patch(facecolor=HIGH_LOW_COLORS["high"], alpha=0.85, label="Positive trend"))
+    if bool((vals < 0).any()):
+        plotted_cats.append("Negative trend")
+        legend_handles.append(Patch(facecolor=HIGH_LOW_COLORS["low"], alpha=0.85, label="Negative trend"))
+    if legend_handles:
+        ax.legend(handles=legend_handles, loc="lower right")
     fig.tight_layout()
 
     saved = save_figure(fig, figures_dir, "pseudobulk_exploratory_trend", formats=("png", "svg"), dpi=300)
     plt.close(fig)
     png_sha = _sha256_file(Path(saved["png"]))
     svg_sha = _sha256_file(Path(saved["svg"]))
-    cats = ["Positive trend", "Negative trend"]
     return {
         "id": "pseudobulk_exploratory_trend",
         "title": f"Exploratory Expression Trend ({target_celltype}, No P-values)",
@@ -2209,8 +2227,8 @@ def _plot_exploratory_trend(
             "source_data": "tables/pseudobulk_exploratory.csv",
             "source_is_private": False,
             "clipped_significant_points": 0,
-            "plotted_color_categories": cats,
-            "legend_color_categories": cats,
+            "plotted_color_categories": plotted_cats,
+            "legend_color_categories": plotted_cats,
             "x_axis_units": ["log2_cpm_diff"],
             "omitted_opposing_members": 0,
         },
@@ -2225,11 +2243,20 @@ def _plot_pathway_bubble(
     apply_academic_style(font_size=10.0)
     top_pw = pw_df.head(12).iloc[::-1].copy()
     top_pw["neg_log10_q"] = -np.log10(pd.to_numeric(top_pw["padj"], errors="coerce").fillna(1.0).clip(lower=1e-20))
+    nes_numeric = pd.to_numeric(top_pw["nes"], errors="coerce")
 
     fig, ax = plt.subplots(figsize=(7.2, max(4.0, 0.45 * len(top_pw) + 1.8)))
-    has_nes = bool(top_pw["nes"].notna().any())
-    x_vals = top_pw["nes"].fillna(top_pw["neg_log10_q"]).astype(float)
-    x_label = "Normalized Enrichment Score (NES)" if has_nes else "-log10(BH-FDR)"
+    # 严禁在同一 X 轴混画 NES 与 -log10(FDR)：仅当全部条目 NES 非空时用 NES，否则统一用 -log10(BH-FDR)
+    use_nes = bool(len(top_pw) > 0 and nes_numeric.notna().all())
+    if use_nes:
+        x_vals = nes_numeric.astype(float)
+        x_label = "Normalized Enrichment Score (NES)"
+        x_unit = "nes"
+    else:
+        x_vals = top_pw["neg_log10_q"].astype(float)
+        x_label = "-log10(BH-FDR)"
+        x_unit = "neg_log10_fdr"
+
     sizes = np.clip(top_pw["overlap_count"].astype(float) * 28.0, 40.0, 320.0)
     sc = ax.scatter(x_vals, range(len(top_pw)), s=sizes, c=top_pw["neg_log10_q"], cmap="viridis", edgecolors="#1B2631", linewidths=0.6)
     ax.set_yticks(range(len(top_pw)))
@@ -2260,7 +2287,7 @@ def _plot_pathway_bubble(
             "clipped_significant_points": 0,
             "plotted_color_categories": ["-log10(BH-FDR)"],
             "legend_color_categories": ["-log10(BH-FDR)"],
-            "x_axis_units": ["nes" if has_nes else "neg_log10_bh_fdr"],
+            "x_axis_units": [x_unit],
             "omitted_opposing_members": 0,
         },
     }
@@ -2276,6 +2303,7 @@ def _plot_cross_patient_signature(
     passed_df = sig_df.loc[sig_df["selected"]]
     none_passed = passed_df.empty
     top_df = sig_df.head(10).iloc[::-1] if none_passed else passed_df.head(15).iloc[::-1]
+    cat_label = "Exploratory candidates" if none_passed else "Consistent signature"
 
     fig, ax = plt.subplots(figsize=(7.2, max(4.0, 0.36 * len(top_df) + 1.8)))
     bars = ax.barh(
@@ -2283,6 +2311,7 @@ def _plot_cross_patient_signature(
         top_df["median_patient_lfc"].astype(float),
         color="#95A5A6" if none_passed else ACADEMIC_PALETTE[0],
         alpha=0.88,
+        label=cat_label,
     )
     for bar, frac in zip(bars, top_df["patient_up_fraction"].astype(float), strict=True):
         ax.text(
@@ -2305,13 +2334,15 @@ def _plot_cross_patient_signature(
         plot_title = f"Cross-Patient Consistent Signature ({target_celltype}, >= {min_patient_fraction * 100:.0f}% pts)"
         meta_title = f"Cross-Patient Consistent Signature ({target_celltype})"
     ax.set_title(plot_title)
+    if len(top_df) > 0:
+        ax.legend(loc="lower right")
     fig.tight_layout()
 
     saved = save_figure(fig, figures_dir, "signature_consistency", formats=("png", "svg"), dpi=300)
     plt.close(fig)
     png_sha = _sha256_file(Path(saved["png"]))
     svg_sha = _sha256_file(Path(saved["svg"]))
-    cat_label = "Exploratory candidates" if none_passed else "Consistent signature"
+    cats = [cat_label] if len(top_df) > 0 else []
     return {
         "id": "signature_consistency",
         "title": meta_title,
@@ -2325,8 +2356,8 @@ def _plot_cross_patient_signature(
             "source_data": "tables/signature_genes.csv",
             "source_is_private": False,
             "clipped_significant_points": 0,
-            "plotted_color_categories": [cat_label],
-            "legend_color_categories": [cat_label],
+            "plotted_color_categories": cats,
+            "legend_color_categories": cats,
             "x_axis_units": ["median_within_patient_log2fc"],
             "omitted_opposing_members": 0,
         },

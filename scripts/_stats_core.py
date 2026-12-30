@@ -169,16 +169,14 @@ def fit_ols_with_hc3(
     tss = float(np.sum((y_c - float(np.mean(y_c))) ** 2))
     r_squared = float(1.0 - rss / tss) if tss > 1e-15 else nan
 
-    # 判断目标特征列是否可估（Gauss-Markov: 单位向量 e_idx 正交于 X 的零空间）
+    # 判断目标特征列是否可估（Gauss-Markov 行空间投影恒等式：e_idx ∈ row(X) <=> ||V_r e_idx||^2 == 1，完整覆盖 n < p 瘦 SVD）
     if design_full_rank:
         estimable = True
-    elif col_norms[feature_idx] <= 1e-15:
+    elif col_norms[feature_idx] <= 1e-15 or design_rank == 0:
         estimable = False
     else:
-        V_null = Vt[design_rank:, :]
-        estimable = bool(
-            V_null.size == 0 or float(np.max(np.abs(V_null[:, feature_idx]))) <= 1e-6
-        )
+        row_proj_sq = float(np.sum(Vt[:design_rank, feature_idx] ** 2))
+        estimable = bool((1.0 - row_proj_sq) <= 1e-12)
 
     beta = nan
     se = nan
@@ -212,7 +210,7 @@ def fit_ols_with_hc3(
             p_value = float(2.0 * stats.t.sf(abs(t_stat), df_resid))
             ci_lower = float(beta - t_crit * se)
             ci_upper = float(beta + t_crit * se)
-        elif rss <= 1e-24 and math.isfinite(beta):
+        elif rss <= 1e-24 and math.isfinite(beta) and abs(beta) > 1e-12:
             p_value = 0.0
             ci_lower = beta
             ci_upper = beta
@@ -540,6 +538,10 @@ def fit_logistic_analytic(
 
     X_raw = X_df[cols].to_numpy(dtype=np.float64)
     n, p = X_raw.shape
+    if n == 0 or y_arr.size != n:
+        raise ValueError("fit_logistic_analytic 输入为空或 y 与 X_df 行数不一致")
+    if not np.all(np.isfinite(y_arr)) or not np.all(np.isfinite(X_raw)):
+        raise ValueError("fit_logistic_analytic 输入包含 NaN/Inf 非有限值，请先执行完整病例清洗")
     score_idx = cols.index(score_col) + 1  # 第 0 列为截距
 
     # 列标准化（仅平移与缩放，构造仿射反变换矩阵 J 使 beta_orig = J @ beta_std）
@@ -592,6 +594,8 @@ def fit_logistic_analytic(
 
         return _nll, _grad, _hess
 
+    solver_diagnostics: list[str] = []
+
     def _solve(lam: float) -> tuple[np.ndarray, bool, float, np.ndarray]:
         nll, grad, hess = _make_objectives(lam)
         w0 = np.zeros(p + 1, dtype=np.float64)
@@ -618,6 +622,7 @@ def fit_logistic_analytic(
                     )
                 w_cand = np.asarray(res.x, dtype=np.float64)
                 if not np.all(np.isfinite(w_cand)):
+                    solver_diagnostics.append(f"{method}(lam={lam}): non_finite_params")
                     continue
                 gnorm = float(np.max(np.abs(grad(w_cand))))
                 if gnorm < best_gnorm:
@@ -626,7 +631,8 @@ def fit_logistic_analytic(
                     best_conv = bool(res.success or gnorm < 1e-5)
                 if best_conv and best_gnorm < 1e-6:
                     break
-            except Exception:
+            except Exception as exc:
+                solver_diagnostics.append(f"{method}(lam={lam}): {type(exc).__name__}: {exc}")
                 continue
 
         H_final = hess(best_w)
@@ -650,7 +656,8 @@ def fit_logistic_analytic(
             min_eig = float(np.min(eigvals))
             max_eig = float(np.max(eigvals))
             cond_try = float(max_eig / min_eig) if min_eig > 0.0 else float("inf")
-        except Exception:
+        except Exception as exc:
+            solver_diagnostics.append(f"mle_hessian_eigvalsh: {type(exc).__name__}: {exc}")
             min_eig = -1.0
             cond_try = float("inf")
 
@@ -690,7 +697,8 @@ def fit_logistic_analytic(
             min_eig = float(np.min(eigvals))
             max_eig = float(np.max(eigvals))
             hessian_cond = float(max_eig / min_eig) if min_eig > 0.0 else float("inf")
-        except Exception:
+        except Exception as exc:
+            solver_diagnostics.append(f"l2_hessian_eigvalsh: {type(exc).__name__}: {exc}")
             hessian_cond = float("inf")
         cov_std = np.linalg.pinv(H_std)
 
@@ -731,4 +739,5 @@ def fit_logistic_analytic(
         "used_l2_fallback": bool(used_l2_fallback),
         "penalizer_used": float(penalizer_used),
         "inference_note": inference_note,
+        "solver_diagnostics": solver_diagnostics,
     }
