@@ -35,6 +35,7 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import _stats_core as stats_core  # noqa: E402
 import singlecell as sc_mod  # noqa: E402
 import validation as val_mod  # noqa: E402
 
@@ -1623,6 +1624,354 @@ def test_v011_p0_validation_post_filter_coverage_and_protective_model_auc(tmp_pa
     assert float(uv["raw_score_auc"]) < 0.20 and float(mv["raw_score_auc"]) < 0.20
     for col in ("log_or", "log_ci_lower", "log_ci_upper", "or_clipped", "raw_score_auc"):
         assert col in res_df.columns
+
+
+# ---------------------------------------------------------------------------
+# 六、v0.2.0 Phase A Part 1 白盒单测（_stats_core / Cox PH / singlecell counts 层）
+# ---------------------------------------------------------------------------
+
+
+def test_v020_stats_core_bh_fdr_and_roc_auc_boundaries() -> None:
+    """白盒核验 _stats_core.bh_fdr（空/单值/含 NaN）与 roc_auc_and_curve（ties/单类）。"""
+    assert stats_core.bh_fdr([]).size == 0
+    np.testing.assert_allclose(stats_core.bh_fdr([0.042]), [0.042])
+
+    pvals = [0.001, np.nan, 0.04, 0.5]
+    qvals = stats_core.bh_fdr(pvals)
+    assert math.isnan(qvals[1])
+    np.testing.assert_allclose(qvals[[0, 2, 3]], [0.003, 0.06, 0.5], rtol=1e-12)
+
+    # ROC AUC 含并列得分与单类边界
+    auc, fpr, tpr, _ = stats_core.roc_auc_and_curve([0, 0, 1, 1], [0.1, 0.5, 0.5, 0.9])
+    assert math.isclose(auc, 0.875, rel_tol=1e-12)
+    assert fpr[0] == 0.0 and tpr[0] == 0.0 and fpr[-1] == 1.0 and tpr[-1] == 1.0
+
+    auc_single, _, _, _ = stats_core.roc_auc_and_curve([1, 1, 1], [0.2, 0.5, 0.8])
+    assert math.isnan(auc_single)
+
+
+def test_v020_stats_core_ols_hc3_and_partial_spearman() -> None:
+    """白盒核验 OLS+HC3 验秩/不可估特征/高杠杆保护、预测带及近似偏 Spearman。"""
+    rng = np.random.default_rng(2020)
+    n = 50
+    x = rng.normal(0.0, 1.0, size=n)
+    cov = rng.normal(0.0, 1.0, size=n)
+    y = 2.0 + 3.0 * x - 1.5 * cov + rng.normal(0.0, 0.6, size=n)
+
+    # 1) 正常满秩 OLS + HC3
+    X_ok = np.column_stack([np.ones(n), x, cov])
+    res_ok = stats_core.fit_ols_with_hc3(y, X_ok, feature_idx=1)
+    assert res_ok["design_full_rank"] is True
+    assert res_ok["design_rank"] == 3
+    assert res_ok["hc3_valid"] is True
+    assert res_ok["hc3_ci_lower"] < res_ok["beta"] < res_ok["hc3_ci_upper"]
+    assert res_ok["hc3_p_value"] < 1e-6
+
+    # 2) 主特征自身与协变量精确共线 -> 不可估系数、SE、P 及 HC3 全部置 NaN
+    X_rank_def = np.column_stack([np.ones(n), x, 2.0 * x])
+    res_def = stats_core.fit_ols_with_hc3(y, X_rank_def, feature_idx=1)
+    assert res_def["design_full_rank"] is False
+    assert res_def["hc3_valid"] is False
+    for k in ("beta", "se", "ci_lower", "ci_upper", "p_value", "hc3_se", "hc3_ci_lower", "hc3_ci_upper", "hc3_p_value"):
+        assert math.isnan(res_def[k]), f"不可估列 {k} 应为 NaN，实际 {res_def[k]}"
+
+    # 3) 单例哑变量产生 h_i = 1 -> hc3_valid=False 且 HC3 置 NaN（严禁夹断）
+    singleton = np.zeros(n)
+    singleton[-1] = 1.0
+    X_lev = np.column_stack([np.ones(n), x, singleton])
+    res_lev = stats_core.fit_ols_with_hc3(y, X_lev, feature_idx=1)
+    assert res_lev["design_full_rank"] is True
+    assert res_lev["max_leverage"] >= 1.0 - 1e-8
+    assert res_lev["hc3_valid"] is False
+    assert math.isnan(res_lev["hc3_p_value"]) and math.isnan(res_lev["hc3_se"])
+
+    # 4) 预测带在正常与零方差输入下均不崩溃
+    xg = np.linspace(-2.0, 2.0, 20)
+    m_pred, lo, hi = stats_core.ols_prediction_band(x, y, xg)
+    assert np.all(lo <= m_pred) and np.all(m_pred <= hi)
+    m_const, lo_c, hi_c = stats_core.ols_prediction_band(np.ones(n), y, xg)
+    np.testing.assert_allclose(m_const, np.mean(y))
+    np.testing.assert_allclose(lo_c, hi_c)
+
+    # 5) 近似偏 Spearman：混合数值+分类协变量及小样本/零方差边界
+    z_df = pd.DataFrame({"age": cov, "site": ["A"] * 25 + ["B"] * 25})
+    ps_ok = stats_core.approx_partial_spearman(x, y, z_df)
+    assert ps_ok["valid"] is True
+    assert ps_ok["df"] == n - 3 - 1
+    assert ps_ok["rho"] > 0.8 and ps_ok["p_value"] < 1e-6
+
+    ps_tiny = stats_core.approx_partial_spearman([1, 2, 3, 4], [2, 4, 6, 8], pd.DataFrame({"a": [1, 2, 3, 4]}))
+    assert ps_tiny["valid"] is False and math.isnan(ps_tiny["rho"])
+    ps_zero_var = stats_core.approx_partial_spearman(np.ones(20), y[:20], None)
+    assert ps_zero_var["valid"] is False and math.isnan(ps_zero_var["rho"])
+
+
+def test_v020_stats_core_logistic_lp_separation_and_scale_invariance() -> None:
+    """白盒核验 LP 分离检测、缩放 1000 倍预测概率/P 值与 J Sigma J^T 协方差反算严格一致。"""
+    rng = np.random.default_rng(2021)
+    n = 60
+    s = np.linspace(-2.0, 2.0, n)
+    age = rng.normal(50.0, 10.0, size=n)
+    y = np.array([0] * 25 + [0, 1, 0, 1, 0, 1, 0, 1, 0, 1] + [1] * 25, dtype=int)
+
+    X1 = pd.DataFrame({"signature_score": s, "age": age})
+    X2 = pd.DataFrame({"signature_score": s * 1000.0, "age": age * 1000.0})
+
+    assert stats_core.detect_separation_lp(np.column_stack([np.ones(n), s]), y) is False
+    fit1 = stats_core.fit_logistic_analytic(y, X1)
+    fit2 = stats_core.fit_logistic_analytic(y, X2)
+
+    assert fit1["converged"] is True and fit2["converged"] is True
+    assert fit1["separation_detected"] is False and fit1["used_l2_fallback"] is False
+    np.testing.assert_allclose(fit1["pred_probs"], fit2["pred_probs"], rtol=1e-6, atol=1e-6)
+    assert math.isclose(fit1["p_value"], fit2["p_value"], rel_tol=1e-6, abs_tol=1e-10)
+    # 原始尺度参数与 SE 严格按 1/1000 缩放，截距完全一致
+    assert math.isclose(fit1["beta"], fit2["beta"] * 1000.0, rel_tol=1e-5)
+    assert math.isclose(fit1["se"], fit2["se"] * 1000.0, rel_tol=1e-5)
+    assert math.isclose(fit1["params_orig"][0], fit2["params_orig"][0], rel_tol=1e-5)
+
+    # 准完全分离触发 LP 检出与 L2 回退（不惩罚截距）
+    s_sep = np.concatenate([np.linspace(-2.0, -0.3, 19), [0.0, 0.0], np.linspace(0.3, 2.0, 19)])
+    y_sep = np.array([0] * 20 + [1] * 20, dtype=int)
+    assert stats_core.detect_separation_lp(np.column_stack([np.ones(40), s_sep]), y_sep) is True
+    fit_sep = stats_core.fit_logistic_analytic(y_sep, pd.DataFrame({"signature_score": s_sep}))
+    assert fit_sep["separation_detected"] is True
+    assert fit_sep["used_l2_fallback"] is True
+    assert fit_sep["penalizer_used"] > 0.0
+
+
+def test_v020_cox_ph_violated_cov_and_singlecell_valid_counts_layer(tmp_path: Path) -> None:
+    """白盒核验真实比例风险下仅协变量违反 PH 报 violated_cov，且 singlecell 优先读取合法 layers['counts']。"""
+    # 1) 真实 PH 指数基线 + 仅协变量交叉违背 PH -> ph_status == "violated_cov" 且 ph_global_p 独立于 ph_min_term_p
+    from lifelines import CoxPHFitter
+    from lifelines.statistics import TimeTransformers, proportional_hazard_test
+
+    rng = np.random.default_rng(2022)
+    n = 200
+    score = rng.normal(0.0, 1.0, size=n)
+    cov = np.array([0] * 100 + [1] * 100, dtype=int)
+    # 精确分段常数风险逆变换采样：score 满足严格恒定比例风险（beta=0.2），仅 cov 在 t=10 处风险比翻转违反 PH
+    e_draw = rng.exponential(scale=1.0, size=n)
+    lam1 = 0.05 * np.exp(0.2 * score + 1.8 * cov)
+    lam2 = 0.05 * np.exp(0.2 * score - 1.8 * cov)
+    t_vals = np.where(e_draw <= 10.0 * lam1, e_draw / lam1, 10.0 + (e_draw - 10.0 * lam1) / lam2)
+    df_cox = pd.DataFrame({"_time": np.maximum(t_vals, 0.05), "_event": np.ones(n), "signature_score": score, "cov": cov})
+    cph = CoxPHFitter().fit(df_cox, duration_col="_time", event_col="_event")
+    diag = val_mod._compute_cox_ph_diagnostics(
+        cph,
+        df_cox,
+        proportional_hazard_test=proportional_hazard_test,
+        TimeTransformers=TimeTransformers,
+    )
+    assert diag["ph_status"] == "violated_cov", f"应识别为 violated_cov，实际: {diag}"
+    assert diag["ph_violated"] is True
+    assert diag["ph_min_term_p"] < 0.05
+    assert 0.0 <= diag["ph_global_p"] <= 1.0
+    assert not math.isclose(diag["ph_global_p"], diag["ph_min_term_p"], rel_tol=1e-9, abs_tol=1e-12)
+
+    # 2) singlecell: .X 为 log1p 归一化小数但 layers["counts"] 为真实非负整数 -> 优先校验并使用 layers["counts"] 成功通过
+    genes = ["COL1A1", "DCN", "CD3D", "CD3E", "MT-CO1"] + [f"G{i:02d}" for i in range(1, 21)]
+    n_cells = 48
+    obs = pd.DataFrame(
+        {
+            "sample_id": [f"S{(i % 6) + 1}" for i in range(n_cells)],
+            "patient_id": [f"P{(i % 6) + 1}" for i in range(n_cells)],
+            "group": ["control" if (i % 6) < 3 else "case" for i in range(n_cells)],
+        },
+        index=[f"C{i:04d}" for i in range(n_cells)],
+    )
+    raw_counts = rng.poisson(lam=12, size=(n_cells, len(genes))).astype(np.float64)
+    norm_x = np.log1p(raw_counts / raw_counts.sum(axis=1, keepdims=True) * 1e4)
+    adata = ad.AnnData(X=norm_x, obs=obs, var=pd.DataFrame(index=genes))
+    adata.layers["counts"] = raw_counts
+    h5ad_ok = tmp_path / "valid_counts_layer.h5ad"
+    adata.write_h5ad(h5ad_ok)
+    loaded = sc_mod._read_single_unit(h5ad_ok, "M_OK")
+    assert "counts" in loaded.layers
+    # 验证加载后已采用真实整数计数而非归一化小数 .X
+    data_arr = loaded.layers["counts"].data
+    assert np.all(np.abs(data_arr - np.rint(data_arr)) <= 1e-4)
+
+
+def test_v020_review_p1_numerical_audit_grouping_and_sample_alignment(tmp_path: Path) -> None:
+    """白盒回归验证代码审查打回项：P1-1 常量结局、P1-2 n<p 不可估、P1-4 图表审计、P1-5 空格分组、P1-6 样本集同源及 P2 校验。"""
+    rng = np.random.default_rng(2026)
+
+    # P1-1: 常量结局 y == 0 (beta=0, se=0, rss=0) -> p_value/ci 必须为 NaN，严禁误报 0.0
+    x_vec = np.linspace(-2.0, 2.0, 30)
+    X_simple = np.column_stack([np.ones(30), x_vec])
+    res_zero_y = stats_core.fit_ols_with_hc3(np.zeros(30), X_simple, feature_idx=1)
+    assert res_zero_y["design_full_rank"] is True
+    assert math.isclose(res_zero_y["beta"], 0.0, abs_tol=1e-12)
+    assert math.isnan(res_zero_y["p_value"])
+    assert math.isnan(res_zero_y["ci_lower"]) and math.isnan(res_zero_y["ci_upper"])
+    # 对比无噪非零斜率 y = 1 + 2*x -> p_value == 0.0
+    res_exact_line = stats_core.fit_ols_with_hc3(1.0 + 2.0 * x_vec, X_simple, feature_idx=1)
+    assert res_exact_line["p_value"] == 0.0
+
+    # P1-2: n < p 且 design_rank == n（瘦 SVD Vt 行数等于 rank，旧切片 V_null 为空会误判可估）
+    X_wide = np.column_stack([np.ones(4), rng.normal(size=(4, 5))])
+    y_wide = rng.normal(size=4)
+    res_wide = stats_core.fit_ols_with_hc3(y_wide, X_wide, feature_idx=1)
+    assert res_wide["design_rank"] == 4 and res_wide["design_full_rank"] is False
+    assert res_wide["estimable"] is False
+    assert res_wide["hc3_valid"] is False
+    for k in ("beta", "se", "p_value", "hc3_se", "hc3_p_value"):
+        assert math.isnan(res_wide[k]), f"n<p 不可估特征 {k} 必须为 NaN"
+
+    # P2: fit_logistic_analytic 对 NaN/Inf 前置校验抛出 ValueError
+    with pytest.raises(ValueError, match="非有限"):
+        stats_core.fit_logistic_analytic(
+            np.array([0, 1, 0, 1]),
+            pd.DataFrame({"signature_score": [0.1, np.nan, 0.3, 0.4]}),
+        )
+
+    # P1-4: _plot_pathway_bubble 禁止混用 NES 与 -log10(FDR)；_plot_exploratory_trend 图例类别真实匹配
+    pw_mixed = pd.DataFrame(
+        {
+            "pathway": ["PW_A", "PW_B"],
+            "nes": [1.8, np.nan],
+            "padj": [0.01, 0.02],
+            "overlap_count": [5, 4],
+        }
+    )
+    fig_pw_mix = sc_mod._plot_pathway_bubble(pw_mixed, "Fibroblast", tmp_path / "figs_p14")
+    assert fig_pw_mix["audit"]["x_axis_units"] == ["neg_log10_fdr"]
+
+    pw_all_nes = pw_mixed.assign(nes=[1.8, -1.5])
+    fig_pw_nes = sc_mod._plot_pathway_bubble(pw_all_nes, "Fibroblast", tmp_path / "figs_p14_nes")
+    assert fig_pw_nes["audit"]["x_axis_units"] == ["nes"]
+
+    exp_pos_only = pd.DataFrame({"gene": ["G1", "G2"], "log2_fold_change_trend": [1.2, 0.5]})
+    fig_exp = sc_mod._plot_exploratory_trend(exp_pos_only, "Fibroblast", "control", "case", tmp_path / "figs_p14_exp")
+    assert fig_exp["audit"]["plotted_color_categories"] == ["Positive trend"]
+    assert fig_exp["audit"]["legend_color_categories"] == ["Positive trend"]
+
+    # P1-5: singlecell 分组列含前后空格（" control "/" case "）与 NaN 时不丢细胞，计数与聚合完全一致
+    n_cells_p15 = 65
+    genes_p15 = [f"G{i:02d}" for i in range(1, 21)]
+    raw_c15 = rng.poisson(lam=10, size=(n_cells_p15, len(genes_p15))).astype(np.float32)
+    pids_p15 = [f"PC{(i % 3) + 1}" for i in range(30)] + [f"PT{(i % 3) + 1}" for i in range(30)] + ["P_NA"] * 5
+    grps_p15: list[object] = [" control "] * 30 + [" case "] * 30 + [np.nan] * 5
+    obs_p15 = pd.DataFrame(
+        {
+            "patient_id": pids_p15,
+            "cell_type": ["Fibroblast"] * n_cells_p15,
+            "group": grps_p15,
+        },
+        index=[f"CELL_{i:03d}" for i in range(n_cells_p15)],
+    )
+    adata_p15 = ad.AnnData(
+        X=sparse.csr_matrix(raw_c15),
+        obs=obs_p15,
+        var=pd.DataFrame(index=genes_p15),
+        layers={"counts": sparse.csr_matrix(raw_c15)},
+    )
+    warns_p15: list[str] = []
+    pb_info, _, _ = sc_mod._run_pseudobulk_de(
+        adata_p15,
+        target_celltype="Fibroblast",
+        patient_col="patient_id",
+        group_col="group",
+        control_group="control",
+        case_group="case",
+        pair_col=None,
+        batch_col=None,
+        min_cells_per_patient=5,
+        gmt_path=None,
+        seed=42,
+        tables_dir=tmp_path / "p15_tables",
+        figures_dir=tmp_path / "p15_figs",
+        warnings_list=warns_p15,
+    )
+    assert pb_info["n_control_patients"] == 3 and pb_info["n_case_patients"] == 3
+    assert pb_info["group_value_counts"]["control"] == 30
+    assert pb_info["group_value_counts"]["case"] == 30
+    assert pb_info["group_value_counts"]["NA"] == 5
+    assert pb_info["excluded_cells_other_groups"] == 5
+    assert pb_info["excluded_patients_other_groups"] == 1
+
+    # P1-6: validation 连续多因素中存在“含缺失的单水平无信息协变量”时，OLS 与近似偏 Spearman 样本集完全一致
+    n_p16 = 45
+    sc16 = rng.normal(0.0, 1.0, size=n_p16)
+    age16 = rng.uniform(30, 70, size=n_p16)
+    y16 = 10.0 + 3.0 * sc16 + 0.05 * age16 + rng.normal(0, 0.5, size=n_p16)
+    const_with_na = ["OnlyLevel"] * 35 + [np.nan] * 10
+    pt_df_16 = pd.DataFrame(
+        {
+            "patient_id": [f"P{i:02d}" for i in range(n_p16)],
+            "signature_score": sc16,
+            "score_group": np.where(sc16 >= np.median(sc16), "High", "Low"),
+            "severity": y16,
+            "age": age16,
+            "single_lvl_na": const_with_na,
+        }
+    )
+    warns_16: list[str] = []
+    res_16, _, _, _ = val_mod._run_continuous(
+        pt_df_16,
+        endpoint_name="severity",
+        value_col="severity",
+        covariates=["age", "single_lvl_na"],
+        figures_dir=tmp_path / "p16_figs",
+        warnings_list=warns_16,
+    )
+    mv_16 = res_16[res_16["model"] == "multivariate_linear"].iloc[0]
+    assert int(mv_16["n_patients"]) == n_p16
+    assert bool(mv_16["partial_spearman_valid"]) is True
+    # Z = [intercept, age] -> rank(Z) = 2，df 必须为 n_p16 - 2 - 1 = 42（证明未因 single_lvl_na 丢掉 10 例）
+    assert int(mv_16["partial_spearman_df"]) == n_p16 - 2 - 1
+
+
+def test_v020_nonzero_constant_outcome_ols_and_prefix_collision_covariates(tmp_path: Path) -> None:
+    """白盒回归验证终审复核 2 处尾巴：非零常量结局 y=5.0 防伪显著 + 前缀碰撞协变量精确溯源。"""
+    # 1) 非零常量结局 y = np.full(30, 5.0)（多组随机种子）-> OLS p_value 与 HC3 统计量全部为 NaN
+    y_const5 = np.full(30, 5.0, dtype=np.float64)
+    for seed in (1, 7, 42, 99, 2026):
+        r = np.random.default_rng(seed)
+        X_rand = np.column_stack([np.ones(30), r.normal(size=30), r.normal(size=30)])
+        res = stats_core.fit_ols_with_hc3(y_const5, X_rand, feature_idx=1)
+        assert res["design_full_rank"] is True
+        assert res["hc3_valid"] is False
+        assert res["hc3_invalid_reason"] == "constant_outcome"
+        for k in ("p_value", "ci_lower", "ci_upper", "hc3_se", "hc3_ci_lower", "hc3_ci_upper", "hc3_p_value"):
+            assert math.isnan(res[k]), f"seed={seed} 非零常量结局 {k} 必须为 NaN，实际为 {res[k]}"
+
+    # 2) 前缀碰撞协变量 covariates=["stage", "stage_group"]：stage 为含 10 缺失单水平无效列，stage_group 有效
+    rng = np.random.default_rng(2027)
+    n = 45
+    sc = rng.normal(0.0, 1.0, size=n)
+    stage_group = ["Early"] * 22 + ["Late"] * 23
+    y_val = 12.0 + 3.2 * sc + np.where(np.array(stage_group) == "Late", 1.5, 0.0) + rng.normal(0, 0.5, size=n)
+    stage_single_with_na = ["Primary"] * 35 + [np.nan] * 10
+
+    pt_df = pd.DataFrame(
+        {
+            "patient_id": [f"P{i:02d}" for i in range(n)],
+            "signature_score": sc,
+            "score_group": np.where(sc >= np.median(sc), "High", "Low"),
+            "severity": y_val,
+            "stage": stage_single_with_na,
+            "stage_group": stage_group,
+        }
+    )
+    warns: list[str] = []
+    res_df, _, _, _ = val_mod._run_continuous(
+        pt_df,
+        endpoint_name="severity",
+        value_col="severity",
+        covariates=["stage", "stage_group"],
+        figures_dir=tmp_path / "figs_prefix_collision",
+        warnings_list=warns,
+    )
+    mv = res_df[res_df["model"] == "multivariate_linear"].iloc[0]
+    assert int(mv["n_patients"]) == n
+    assert bool(mv["partial_spearman_valid"]) is True
+    # Z = [intercept, stage_group_Late] -> rank(Z) = 2，df 必须为 n - 2 - 1 = 42（绝不因 stage 前缀碰撞丢掉 10 例）
+    assert int(mv["partial_spearman_df"]) == n - 3
+
+
+
 
 
 

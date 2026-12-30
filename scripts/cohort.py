@@ -152,6 +152,134 @@ CONTENT_RANGE_206_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECA
 CONTENT_RANGE_416_RE = re.compile(r"^bytes\s+\*/(\d+)$", re.IGNORECASE)
 PERCENT_HEX_RE = re.compile(r"%[0-9A-F]{2}")
 
+CELL_SORTING_CHOICES: tuple[str, ...] = (
+    "unsorted",
+    "cd45_enriched",
+    "epithelial_enriched",
+    "stromal_enriched",
+    "other",
+    "unknown",
+)
+SEQUENCING_MATERIAL_CHOICES: tuple[str, ...] = ("whole_cell", "nuclei", "unknown")
+TARGET_COMPARTMENT_CHOICES: tuple[str, ...] = (
+    "malignant_epithelial",
+    "immune",
+    "stromal",
+    "any",
+)
+
+# 明确已知的分选策略与目标腔室不兼容组合
+_INCOMPATIBLE_SORTING_COMPARTMENTS: dict[str, frozenset[str]] = {
+    "cd45_enriched": frozenset({"malignant_epithelial", "stromal"}),
+    "epithelial_enriched": frozenset({"immune", "stromal"}),
+    "stromal_enriched": frozenset({"malignant_epithelial", "immune"}),
+}
+
+
+def _evaluate_cell_sorting_audit(
+    cell_sorting: str | None,
+    sequencing_material: str | None,
+    sorting_evidence: str | None,
+    target_compartment: str | None,
+) -> tuple[dict[str, Any], list[str]]:
+    """执行单细胞分选策略与测序材料正交双维度核查，返回审计字典与中文告警列表。"""
+    sorting = (cell_sorting or "unknown").strip().lower()
+    if sorting not in CELL_SORTING_CHOICES:
+        sorting = "unknown"
+    material = (sequencing_material or "unknown").strip().lower()
+    if material not in SEQUENCING_MATERIAL_CHOICES:
+        material = "unknown"
+    evidence = (sorting_evidence or "").strip()
+    target = (target_compartment or "any").strip().lower()
+    if target not in TARGET_COMPARTMENT_CHOICES:
+        target = "any"
+
+    warnings: list[str] = []
+    incompatible_targets = _INCOMPATIBLE_SORTING_COMPARTMENTS.get(sorting, frozenset())
+    if target in incompatible_targets:
+        compartment_compatible: bool | None = False
+        recommendation_status = "incompatible_compartment"
+        warnings.append(
+            f"单细胞分选腔室不兼容告警：当前分选策略为 `{sorting}`，"
+            f"无法完整代表目标腔室 `{target}`，禁止推荐用于该腔室的标准验证；"
+            "请换用未分选（unsorted）或与目标腔室一致的分选队列。"
+        )
+    elif sorting in {"unknown", "other"} or not evidence:
+        compartment_compatible = None if (sorting == "unknown" and target != "any") else True
+        recommendation_status = "exploratory_only"
+        if sorting == "unknown":
+            warnings.append(
+                "单细胞分选策略未声明（unknown），无法排除流式分选（如 CD45+ 免疫富集）导致的腔室偏倚，"
+                "单细胞用途最高仅标为探索性参考（exploratory_only）。"
+            )
+        elif not evidence:
+            warnings.append(
+                f"单细胞分选策略（{sorting}）未提供原论文或数据库证据来源（--sorting-evidence），"
+                "单细胞用途最高仅标为探索性参考（exploratory_only）。"
+            )
+        else:
+            warnings.append(
+                "单细胞分选策略为其他定制分选（other），单细胞用途最高仅标为探索性参考（exploratory_only）。"
+            )
+    else:
+        compartment_compatible = True
+        recommendation_status = "standard"
+
+    if material == "nuclei":
+        warnings.append(
+            "测序材料为单细胞核（nuclei / snRNA-seq），与分选策略正交共存；"
+            "核内前体转录本比例与全细胞胞质 mRNA 存在系统差异，跨研究对比时须注明材料差异。"
+        )
+
+    audit = {
+        "cell_sorting": sorting,
+        "sequencing_material": material,
+        "sorting_evidence": evidence,
+        "target_compartment": target,
+        "compartment_compatible": compartment_compatible,
+        "recommendation_status": recommendation_status,
+    }
+    return audit, warnings
+
+
+def _apply_sorting_audit_to_capabilities(
+    capabilities: dict[str, dict[str, Any]],
+    cell_sorting_audit: dict[str, Any],
+) -> None:
+    """将单细胞分选腔室核查结果同步作用于 capabilities['scrna']，实现前置降级或阻断。"""
+    scrna_cap = capabilities.get("scrna")
+    if not isinstance(scrna_cap, dict) or not scrna_cap.get("eligible"):
+        return
+    status = cell_sorting_audit.get("recommendation_status")
+    sorting = cell_sorting_audit.get("cell_sorting")
+    target = cell_sorting_audit.get("target_compartment")
+    if status == "incompatible_compartment":
+        scrna_cap["eligible"] = False
+        scrna_cap["mode"] = "incompatible_compartment"
+        scrna_cap["reason"] = (
+            f"已阻断：当前单细胞队列分选策略为 `{sorting}`，与目标腔室 `{target}` 不兼容，"
+            "禁止推荐用于该目标细胞程序的验证。"
+        )
+    elif status == "exploratory_only" and scrna_cap.get("mode") == "standard":
+        scrna_cap["mode"] = "exploratory_only"
+        scrna_cap["reason"] = (
+            str(scrna_cap.get("reason", "")).rstrip("。")
+            + "（因分选策略未知或缺少原论文/数据库证据来源，单细胞用途已降级为 exploratory_only）。"
+        )
+
+
+def _compute_group_value_counts(series: pd.Series) -> dict[str, int]:
+    """完整统计分组列全部唯一值频数（含 NA/Other/Unknown），空值统一归入 'NA'。"""
+    counts: dict[str, int] = {}
+    for val in series.tolist():
+        if pd.isna(val):
+            key = "NA"
+        else:
+            s = str(val).strip()
+            key = s if s else "NA"
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
 
 # ---------------------------------------------------------------------------
 # 异常、脱敏与统一双段式报错输出
@@ -1098,6 +1226,20 @@ def cmd_screen(args: argparse.Namespace) -> int:
     cohort_results: list[dict[str, Any]] = []
     all_ambiguities: list[dict[str, Any]] = []
     global_unique_patients: set[str] = set()
+    has_any_scrna_cohort = False
+
+    cell_sorting_audit, raw_sorting_warnings = _evaluate_cell_sorting_audit(
+        getattr(args, "cell_sorting", "unknown"),
+        getattr(args, "sequencing_material", "unknown"),
+        getattr(args, "sorting_evidence", ""),
+        getattr(args, "target_compartment", "any"),
+    )
+    explicit_sorting_args = (
+        cell_sorting_audit["cell_sorting"] != "unknown"
+        or cell_sorting_audit["sequencing_material"] != "unknown"
+        or bool(cell_sorting_audit["sorting_evidence"])
+        or cell_sorting_audit["target_compartment"] != "any"
+    )
 
     for cohort_id, recs in grouped.items():
         cohort_cols = {
@@ -1124,6 +1266,8 @@ def cmd_screen(args: argparse.Namespace) -> int:
             any(k in _clean_str(r.get("data_type")).lower() for k in ("scrna", "single_cell", "10x", "h5ad"))
             for r in recs
         )
+        if is_scrna_cohort:
+            has_any_scrna_cohort = True
 
         has_any_outcome = False
         cohort_ambiguities: list[dict[str, Any]] = []
@@ -1258,6 +1402,7 @@ def cmd_screen(args: argparse.Namespace) -> int:
 
         unique_matrix_units = len(seen_hashes) if matrix_record_count > 0 else 0
         capabilities = _infer_capabilities(data_types, len(patients_set), has_any_outcome)
+        _apply_sorting_audit_to_capabilities(capabilities, cell_sorting_audit)
         all_ambiguities.extend(cohort_ambiguities)
 
         cohort_results.append(
@@ -1284,6 +1429,9 @@ def cmd_screen(args: argparse.Namespace) -> int:
     cross_cohort_duplicates = sorted(
         pid for pid, cset in patient_to_cohorts.items() if len(cset) > 1
     )
+    sorting_warnings = (
+        raw_sorting_warnings if (has_any_scrna_cohort or explicit_sorting_args) else []
+    )
 
     screening_result = {
         "schema_version": "1.0",
@@ -1295,6 +1443,8 @@ def cmd_screen(args: argparse.Namespace) -> int:
         "cross_cohort_duplicate_patients": cross_cohort_duplicates,
         "has_ambiguity": len(all_ambiguities) > 0,
         "ambiguity_count": len(all_ambiguities),
+        "cell_sorting_audit": cell_sorting_audit,
+        "warnings": sorting_warnings,
         "cohorts": cohort_results,
         "ambiguities": all_ambiguities,
     }
@@ -1328,6 +1478,8 @@ def cmd_screen(args: argparse.Namespace) -> int:
         "cross_cohort_duplicate_count": len(cross_cohort_duplicates),
         "has_ambiguity": len(all_ambiguities) > 0,
         "ambiguity_count": len(all_ambiguities),
+        "cell_sorting_audit": cell_sorting_audit,
+        "warnings": sorting_warnings,
         "cohorts": agent_cohorts,
         "outputs": {
             "screening_result": str(out_dir / "screening_result.json"),
@@ -1344,11 +1496,17 @@ def cmd_screen(args: argparse.Namespace) -> int:
         f"- 原始样本记录数：**{len(all_records)}** 条",
         f"- 去重后独立患者总数：**{len(global_unique_patients)}** 例",
         f"- 跨队列重复患者数：**{len(cross_cohort_duplicates)}** 例",
+        f"- 单细胞分选与测序材料核查：分选=`{cell_sorting_audit['cell_sorting']}` ｜ 测序材料=`{cell_sorting_audit['sequencing_material']}` ｜ 目标腔室=`{cell_sorting_audit['target_compartment']}` ｜ 建议状态=`{cell_sorting_audit['recommendation_status']}`",
         f"- 是否需要生成人工临床核对补表：**{'是（检测到缺失或冲突字段）' if all_ambiguities else '否（临床字段干净完整）'}**",
         "",
-        "## 各队列按用途分级结果",
-        "",
     ]
+    if sorting_warnings:
+        md_lines.append("## 分选腔室与测序材料核查告警")
+        md_lines.append("")
+        for w in sorting_warnings:
+            md_lines.append(f"- {w}")
+        md_lines.append("")
+    md_lines.extend(["## 各队列按用途分级结果", ""])
     for c in cohort_results:
         md_lines.append(f"### {c['cohort_id']}")
         md_lines.append(
@@ -2217,20 +2375,25 @@ def _qc_scrna(
             "warnings": [],
         }
 
-    # 单文件或 10x 目录
-    if matrix_arg is None:
-        raise CohortError(
-            exit_code=EXIT_ARG,
-            error_code="MISSING_SCRNA_MATRIX",
-            reason="执行单细胞（`scrna`）体检时未提供 `--matrix`，且元数据中不含 `matrix_path` 列。",
-            suggestion="请通过 `--matrix` 提供 `.h5ad` 文件、10x 目录或包含 `matrix_path` 列的清单 CSV。",
-        )
-    sha = compute_path_content_sha256(matrix_arg)
+    # 单文件或 10x 目录；若未传 --matrix，允许仅基于元数据执行单细胞样本盘点与分选策略核查
     unique_patients = (
         int(meta_df[patient_col].dropna().astype(str).nunique())
         if patient_col and patient_col in meta_df.columns
         else int(len(meta_df))
     )
+    if matrix_arg is None:
+        return {
+            "purpose": "scrna",
+            "initial_records": int(len(meta_df)),
+            "initial_matrix_units": 0,
+            "unique_matrix_units": 0,
+            "duplicate_matrices_by_path": 0,
+            "duplicate_matrices_by_hash": 0,
+            "initial_patients": unique_patients,
+            "unique_patients": unique_patients,
+            "warnings": ["未提供 `--matrix` 路径，本次仅完成单细胞元数据盘点与分选/测序材料核查。"],
+        }
+    sha = compute_path_content_sha256(matrix_arg)
     return {
         "purpose": "scrna",
         "initial_records": int(len(meta_df)),
@@ -2751,6 +2914,25 @@ def cmd_qc(args: argparse.Namespace) -> int:
             suggestion="请将 `--purpose` 设为 `scrna`、`bulk_de`、`bulk_score` 或 `clinical_outcome`。",
         )
 
+    cell_sorting_audit, sorting_warnings = _evaluate_cell_sorting_audit(
+        getattr(args, "cell_sorting", "unknown"),
+        getattr(args, "sequencing_material", "unknown"),
+        getattr(args, "sorting_evidence", ""),
+        getattr(args, "target_compartment", "any"),
+    )
+    qc_body["cell_sorting_audit"] = cell_sorting_audit
+    if purpose == "scrna" and sorting_warnings:
+        existing_warnings = list(qc_body.get("warnings", []))
+        for w in sorting_warnings:
+            if w not in existing_warnings:
+                existing_warnings.append(w)
+        qc_body["warnings"] = existing_warnings
+
+    group_value_counts: dict[str, int] | None = None
+    if group_col and group_col in meta_df.columns:
+        group_value_counts = _compute_group_value_counts(meta_df[group_col])
+        qc_body["group_value_counts"] = group_value_counts
+
     _assert_safe_write_target(out_dir, out_dir.name)
     out_dir.mkdir(parents=True, exist_ok=True)
     qc_report = {
@@ -2759,11 +2941,12 @@ def cmd_qc(args: argparse.Namespace) -> int:
         "generated_at": datetime.now(timezone.utc).isoformat(),
         **qc_body,
     }
-    agent_summary = {
+    agent_summary: dict[str, Any] = {
         "ok": True,
         "schema_version": "1.0",
         "purpose": purpose,
         "unique_patients": qc_body.get("unique_patients"),
+        "cell_sorting_audit": cell_sorting_audit,
         "warnings": qc_body.get("warnings", []),
         "summary": {k: v for k, v in qc_body.items() if k not in {"matrix_units"}},
         "outputs": {
@@ -2772,6 +2955,8 @@ def cmd_qc(args: argparse.Namespace) -> int:
             "qc_summary_md": str(out_dir / "qc_summary.md"),
         },
     }
+    if group_value_counts is not None:
+        agent_summary["group_value_counts"] = group_value_counts
 
     md_lines = [
         f"# 数据质量体检报告（用途：{purpose}）",
@@ -2829,6 +3014,29 @@ def build_parser() -> FriendlyArgumentParser:
     p_screen.add_argument("--output-dir", required=True, help="输出目录")
     p_screen.add_argument("--organism", default="Homo sapiens", help="物种过滤（默认 Homo sapiens）")
     p_screen.add_argument("--offline", action="store_true", help="强制离线模式，仅读取本地 --input")
+    p_screen.add_argument(
+        "--cell-sorting",
+        default="unknown",
+        choices=CELL_SORTING_CHOICES,
+        help="单细胞分选策略（默认 unknown）",
+    )
+    p_screen.add_argument(
+        "--sequencing-material",
+        default="unknown",
+        choices=SEQUENCING_MATERIAL_CHOICES,
+        help="单细胞测序材料：全细胞或单细胞核（默认 unknown）",
+    )
+    p_screen.add_argument(
+        "--sorting-evidence",
+        default="",
+        help="分选策略的原论文或公开库方法学来源说明",
+    )
+    p_screen.add_argument(
+        "--target-compartment",
+        default="any",
+        choices=TARGET_COMPARTMENT_CHOICES,
+        help="拟验证的目标细胞腔室（默认 any）",
+    )
     p_screen.add_argument("--json", action="store_true", help="以结构化 JSON 格式输出到 stdout")
 
     # download
@@ -2883,6 +3091,29 @@ def build_parser() -> FriendlyArgumentParser:
         help="随访时间单位",
     )
     p_qc.add_argument("--covariates", help="拟校正协变量列名（逗号分隔）")
+    p_qc.add_argument(
+        "--cell-sorting",
+        default="unknown",
+        choices=CELL_SORTING_CHOICES,
+        help="单细胞分选策略（默认 unknown）",
+    )
+    p_qc.add_argument(
+        "--sequencing-material",
+        default="unknown",
+        choices=SEQUENCING_MATERIAL_CHOICES,
+        help="单细胞测序材料：全细胞或单细胞核（默认 unknown）",
+    )
+    p_qc.add_argument(
+        "--sorting-evidence",
+        default="",
+        help="分选策略的原论文或公开库方法学来源说明",
+    )
+    p_qc.add_argument(
+        "--target-compartment",
+        default="any",
+        choices=TARGET_COMPARTMENT_CHOICES,
+        help="拟验证的目标细胞腔室（默认 any）",
+    )
     p_qc.add_argument("--json", action="store_true", help="以结构化 JSON 格式输出到 stdout")
 
     return parser
