@@ -156,6 +156,41 @@ VERDICT_LABELS: dict[str, str] = {
     "negative_stop": "阴性止损（合格队列未支持或已排除预设有效效应，不建议直接投入湿实验）",
 }
 
+ALLOWED_DELIVERY_MODES: tuple[str, ...] = ("compat", "formal")
+DELIVERY_MODE_BANNERS: dict[str, str] = {
+    "compat": "兼容模式·未经完整正式证据链核验",
+    "formal": "正式模式·已通过独立只读对抗审计与底表锁定证据链核验",
+}
+ALLOWED_BINDING_CATEGORIES: frozenset[str] = frozenset(
+    {"confirmed", "exploratory", "inconclusive", "negative"}
+)
+ALLOWED_DIRECTIONS: frozenset[str] = frozenset({"positive", "negative", "neutral"})
+DIRECTION_LABELS: dict[str, str] = {
+    "positive": "正向效应",
+    "negative": "负向效应",
+    "neutral": "中性（位于无效值）",
+}
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+RATIO_EFFECT_COL_RE = re.compile(
+    r"(?:^|_)(?:or|hr|rr|irr|odds_ratio|hazard_ratio|risk_ratio|fold_change|fc)(?:_|$)",
+    re.IGNORECASE,
+)
+STRONG_SIGNIFICANCE_RE = re.compile(
+    r"(?:显著(?:正相关|负相关|相关|降低|升高|增加|减少|改善|恶化|差异|预测|高于|低于|优于|劣于|关联|延长|缩短|抑制|促进)"
+    r"|(?:达|达到|具|具有)?统计学显著"
+    r"|呈显著"
+    r"|statistically\s+significant"
+    r"|significantly\s+(?:associated|correlated|increased|decreased|higher|lower|improved|worse|reduced|elevated))",
+    re.IGNORECASE,
+)
+NEGATION_TOKEN_RE = re.compile(
+    r"(?:未|不|无|非|没|尚无|尚未|\bnot\b|\bno\b|\bnon-)",
+    re.IGNORECASE,
+)
+RAW_PVALUE_COL_NAMES: frozenset[str] = frozenset(
+    {"p", "pval", "p_val", "pvalue", "p_value", "raw_p", "raw_pvalue", "nominal_p"}
+)
+
 
 # ---------------------------------------------------------------------------
 # 可复用学术绘图样式与 300 dpi + 矢量图导出辅助（供 singlecell / validation 导入）
@@ -849,6 +884,11 @@ def _load_and_validate_runs(
                     "vector_path": vec_path,
                     "vector_sha256": _sha256_file(vec_path),
                     "vector_size_bytes": vec_path.stat().st_size,
+                    "recorded_png_sha256": f_entry.get("png_sha256"),
+                    "recorded_svg_sha256": f_entry.get("svg_sha256"),
+                    "recorded_pdf_sha256": f_entry.get("pdf_sha256"),
+                    "recorded_vector_sha256": f_entry.get("vector_sha256"),
+                    "audit": f_entry.get("audit"),
                 }
             )
 
@@ -864,6 +904,748 @@ def _load_and_validate_runs(
         )
 
     return validated_runs
+
+
+# ---------------------------------------------------------------------------
+# formal 模式独立只读对抗审计、底表锁定事实卡与全量防篡改核验（契约 §5.2）
+# ---------------------------------------------------------------------------
+
+
+def _format_locked_number(val: float) -> str:
+    """将底表有限数值格式化为人类可读且保留有效位数的字符串。"""
+    if val == 0.0:
+        return "0"
+    abs_v = abs(val)
+    if 1e-4 <= abs_v < 1e6:
+        s = f"{val:.6f}".rstrip("0").rstrip(".")
+        return "0" if s in {"", "-0"} else s
+    return f"{val:.4e}"
+
+
+def _is_ratio_effect_col(col_name: str) -> bool:
+    """判定效应量列是否为比率型（OR/HR/RR/FC，以 1.0 为无效值），对数变换列归为差值型（以 0.0 为无效值）。"""
+    c = col_name.strip().lower()
+    if "log" in c:
+        return False
+    return bool(RATIO_EFFECT_COL_RE.search(c))
+
+
+def _has_unnegated_strong_significance_claim(text: str) -> str | None:
+    """检测自由文本中是否出现未被否定词修饰的强显著断言词，命中则返回匹配片段。"""
+    if not text:
+        return None
+    for m in STRONG_SIGNIFICANCE_RE.finditer(text):
+        prefix = text[max(0, m.start() - 12) : m.start()]
+        clause_tail = re.split(r"[，。；;,.()（）\n]", prefix)[-1]
+        if NEGATION_TOKEN_RE.search(clause_tail):
+            continue
+        return m.group(0)
+    return None
+
+
+def _validate_redteam_review(
+    review_arg: str | None,
+    validated_runs: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """formal 模式门禁 1：核验独立只读对抗审计记录存在、非 symlink 且 10 项清零 PASS。"""
+    if not review_arg or not str(review_arg).strip():
+        raise PlottingError(
+            exit_code=EXIT_DATA,
+            error_code="REDTEAM_REVIEW_REQUIRED",
+            reason="正式模式（`--mode formal`）必须提供独立只读对抗审计记录（`--redteam-review <json>`），当前缺失该文件。",
+            suggestion="请先完成步骤 5A 独立只读对抗审计并生成 10 项清零 PASS 的审计 JSON 后，再通过 `--redteam-review` 传入；如仅生成未核验草稿请使用 `--mode compat`。",
+        )
+
+    rt_path = Path(review_arg)
+    _check_no_symlink_components(
+        rt_path,
+        "独立对抗审计记录（redteam-review）",
+        must_exist=False,
+        error_code="ASSET_SYMLINK_FORBIDDEN",
+    )
+    if not rt_path.is_file():
+        raise PlottingError(
+            exit_code=EXIT_DATA,
+            error_code="REDTEAM_REVIEW_REQUIRED",
+            reason=f"找不到指定的独立只读对抗审计记录文件：`{rt_path.name}`。",
+            suggestion="请核对 `--redteam-review` 路径并确保独立审稿记录文件已真实生成。",
+            details={"path": str(rt_path)},
+        )
+
+    try:
+        rt = json.loads(rt_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise PlottingError(
+            exit_code=EXIT_DATA,
+            error_code="REDTEAM_REVIEW_FAILED",
+            reason=f"无法解析独立对抗审计记录 JSON（`{rt_path.name}`）：{exc}",
+            suggestion="请检查审计记录是否为合法 UTF-8 JSON 文件后重试。",
+        ) from exc
+
+    if not isinstance(rt, dict):
+        raise PlottingError(
+            exit_code=EXIT_DATA,
+            error_code="REDTEAM_REVIEW_FAILED",
+            reason="独立对抗审计记录 JSON 顶层必须是对象（字典）。",
+            suggestion="请按规范生成包含 schema_version、reviewer_isolated、status、p0_open_count、reviewed_runs 与 10 项 checklist 的审稿记录。",
+        )
+
+    failures: list[str] = []
+    if rt.get("schema_version") != "1.0":
+        failures.append(f"schema_version 须为 '1.0'（实际为 {rt.get('schema_version')!r}）")
+    if rt.get("reviewer_isolated") is not True:
+        failures.append("reviewer_isolated 必须严格为 true（须由独立只读审稿代理出具）")
+    if rt.get("status") != "PASS":
+        failures.append(f"status 必须为 'PASS'（实际为 {rt.get('status')!r}）")
+
+    p0_open = rt.get("p0_open_count")
+    if isinstance(p0_open, bool) or not isinstance(p0_open, int) or p0_open != 0:
+        failures.append(f"p0_open_count 必须为整数 0（实际为 {p0_open!r}）")
+
+    reviewed_runs = rt.get("reviewed_runs")
+    required_run_ids = {str(r["run_id"]) for r in validated_runs}
+    if not isinstance(reviewed_runs, list):
+        failures.append("reviewed_runs 必须为数组")
+    else:
+        reviewed_set = {str(x) for x in reviewed_runs}
+        missing_runs = sorted(required_run_ids - reviewed_set)
+        if missing_runs:
+            failures.append(f"reviewed_runs 未覆盖全部上游运行记录（缺少：{', '.join(missing_runs)}）")
+
+    checklist = rt.get("checklist")
+    if not isinstance(checklist, dict):
+        failures.append("checklist 必须为包含 10 项核查结果的字典")
+    else:
+        if len(checklist) < 10:
+            failures.append(f"checklist 核查项不足 10 项（当前仅 {len(checklist)} 项）")
+        failed_items = sorted(k for k, v in checklist.items() if v is not True)
+        if failed_items:
+            failures.append(f"checklist 存在未通过项：{', '.join(failed_items)}")
+
+    if failures:
+        raise PlottingError(
+            exit_code=EXIT_DATA,
+            error_code="REDTEAM_REVIEW_FAILED",
+            reason="独立只读对抗审计未通过正式签发门禁：" + "；".join(failures) + "。",
+            suggestion="请先逐项修复所有未清零的 P0/核查缺陷，并重新由独立只读审稿代理签发 PASS 记录后再运行 `--mode formal`。",
+            details={"failures": failures},
+        )
+    return rt
+
+
+def _validate_formal_runs_and_figure_audits(validated_runs: list[dict[str, Any]]) -> None:
+    """formal 模式门禁 3：全文件输入 SHA-256 重核、图表 SHA-256 重核与保真度 audit 6 项硬校验。"""
+    for run in validated_runs:
+        run_id = str(run["run_id"])
+        run_dir = run["meta_path"].parent
+        meta = run["meta"]
+
+        # 1) 重算上游 input_files[*] 完整文件 SHA-256（绝不截断前 2 MB）
+        raw_inputs = meta.get("input_files")
+        if isinstance(raw_inputs, list):
+            for idx, entry in enumerate(raw_inputs, 1):
+                if not isinstance(entry, dict):
+                    continue
+                rec_sha_raw = entry.get("sha256")
+                raw_path = entry.get("path")
+                if rec_sha_raw is None and raw_path is None:
+                    continue
+                rec_sha = str(rec_sha_raw or "").strip().lower()
+                if not SHA256_HEX_RE.fullmatch(rec_sha):
+                    raise PlottingError(
+                        exit_code=EXIT_DATA,
+                        error_code="INPUT_HASH_MISMATCH",
+                        reason=f"上游运行 `{run_id}` 的第 {idx} 项输入文件记录的 SHA-256 格式非法（须为 64 位小写十六进制）。",
+                        suggestion="请重新运行上游计算脚本生成完整的全文件 SHA-256 记录后再签发正式报告。",
+                        details={"run_id": run_id, "input_index": idx},
+                    )
+                if not raw_path or not isinstance(raw_path, str):
+                    raise PlottingError(
+                        exit_code=EXIT_DATA,
+                        error_code="INPUT_HASH_MISMATCH",
+                        reason=f"上游运行 `{run_id}` 的第 {idx} 项输入文件缺少路径，无法执行防篡改重算。",
+                        suggestion="请保留上游输入文件并在 `run_meta.json` 中记录完整可读路径。",
+                        details={"run_id": run_id, "input_index": idx},
+                    )
+                p = Path(raw_path)
+                if not p.is_absolute():
+                    p = run_dir / p
+                _check_no_symlink_components(
+                    p,
+                    f"上游输入文件（{run_id}#{idx}）",
+                    must_exist=False,
+                    error_code="ASSET_SYMLINK_FORBIDDEN",
+                )
+                if not p.is_file():
+                    raise PlottingError(
+                        exit_code=EXIT_DATA,
+                        error_code="INPUT_HASH_MISMATCH",
+                        reason=f"防篡改重核失败：上游运行 `{run_id}` 记录的输入文件 `{p.name}` 不存在或已被移走。",
+                        suggestion="请恢复原始输入文件或重新运行上游计算脚本以重建一致的证据链。",
+                        details={"run_id": run_id, "path": str(p)},
+                    )
+                actual_sha = _sha256_file(p).lower()
+                if actual_sha != rec_sha:
+                    raise PlottingError(
+                        exit_code=EXIT_DATA,
+                        error_code="INPUT_HASH_MISMATCH",
+                        reason=(
+                            f"防篡改重核拦截：上游运行 `{run_id}` 的输入文件 `{p.name}` 全文件 SHA-256 "
+                            "与 `run_meta.json` 原始记录不一致，输入数据在计算完成后被修改过。"
+                        ),
+                        suggestion="严禁在事后改动上游输入数据；请使用未篡改的原始输入重新运行上游分析后再签发正式报告。",
+                        details={
+                            "run_id": run_id,
+                            "filename": p.name,
+                            "recorded_sha256": rec_sha,
+                            "actual_sha256": actual_sha,
+                        },
+                    )
+
+        # 2) 重核每张核心图的 SHA-256 与保真度 audit 字典
+        for fig in run["figures"]:
+            fig_id = str(fig["id"])
+
+            rec_png = fig.get("recorded_png_sha256")
+            if rec_png is not None and str(rec_png).strip() != "":
+                rec_png_s = str(rec_png).strip().lower()
+                if not SHA256_HEX_RE.fullmatch(rec_png_s) or rec_png_s != fig["png_sha256"].lower():
+                    raise PlottingError(
+                        exit_code=EXIT_DATA,
+                        error_code="FIGURE_HASH_MISMATCH",
+                        reason=(
+                            f"防篡改重核拦截：核心图 `{fig_id}`（运行 `{run_id}`）的 PNG 位图文件 SHA-256 "
+                            "与 `run_meta.json` 记录不一致，图片疑似被事后替换或修改。"
+                        ),
+                        suggestion="禁止手工替换成品图；请由上游计算脚本重新生成图表与 `run_meta.json` 后再签发正式报告。",
+                        details={
+                            "run_id": run_id,
+                            "figure_id": fig_id,
+                            "recorded_png_sha256": rec_png_s,
+                            "actual_png_sha256": fig["png_sha256"].lower(),
+                        },
+                    )
+
+            vec_kind = fig["vector_kind"]
+            rec_vec = (
+                fig.get("recorded_svg_sha256")
+                if vec_kind == "svg"
+                else fig.get("recorded_pdf_sha256")
+            )
+            if rec_vec is None or str(rec_vec).strip() == "":
+                rec_vec = fig.get("recorded_vector_sha256")
+            if rec_vec is not None and str(rec_vec).strip() != "":
+                rec_vec_s = str(rec_vec).strip().lower()
+                if not SHA256_HEX_RE.fullmatch(rec_vec_s) or rec_vec_s != fig["vector_sha256"].lower():
+                    raise PlottingError(
+                        exit_code=EXIT_DATA,
+                        error_code="FIGURE_HASH_MISMATCH",
+                        reason=(
+                            f"防篡改重核拦截：核心图 `{fig_id}`（运行 `{run_id}`）的 {vec_kind.upper()} 矢量图 SHA-256 "
+                            "与 `run_meta.json` 记录不一致，矢量图疑似被事后替换。"
+                        ),
+                        suggestion="请由上游计算脚本重新生成配套 PNG 与矢量图后再签发正式报告。",
+                        details={
+                            "run_id": run_id,
+                            "figure_id": fig_id,
+                            "vector_kind": vec_kind,
+                        },
+                    )
+
+            audit = fig.get("audit")
+            if not isinstance(audit, dict) or not audit:
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="FIGURE_AUDIT_MISSING",
+                    reason=(
+                        f"正式模式图表保真度拦截：上游运行 `{run_id}` 的核心图 `{fig_id}` 缺少 `audit` 保真度审计对象。"
+                    ),
+                    suggestion="请使用 v0.2.0 及以上的受控绘图脚本重新生成带完整 `audit` 字段的 `run_meta.json`。",
+                    details={"run_id": run_id, "figure_id": fig_id},
+                )
+
+            violations: list[str] = []
+            clipped = audit.get("clipped_significant_points")
+            if isinstance(clipped, bool) or not isinstance(clipped, int) or clipped != 0:
+                violations.append(f"存在被坐标轴裁切的显著数据点（clipped_significant_points={clipped!r}）")
+
+            plotted_colors = audit.get("plotted_color_categories")
+            legend_colors = audit.get("legend_color_categories")
+            if plotted_colors is not None or legend_colors is not None:
+                if not isinstance(plotted_colors, list) or not isinstance(legend_colors, list):
+                    violations.append("plotted_color_categories 与 legend_color_categories 必须为数组")
+                else:
+                    missing_legend = sorted(
+                        {str(x) for x in plotted_colors} - {str(x) for x in legend_colors}
+                    )
+                    if missing_legend:
+                        violations.append(
+                            f"图内使用的颜色类别未在图例中完整定义（缺少：{', '.join(missing_legend)}）"
+                        )
+
+            x_units = audit.get("x_axis_units")
+            if x_units is not None:
+                if not isinstance(x_units, list) or len(x_units) > 1:
+                    violations.append(f"单图横轴混用多个不同量纲（x_axis_units={x_units!r}）")
+
+            if (
+                "heatmap_vmax" in audit
+                and "data_abs_max" in audit
+                and audit["heatmap_vmax"] is not None
+                and audit["data_abs_max"] is not None
+            ):
+                try:
+                    vmax = float(audit["heatmap_vmax"])
+                    dmax = float(audit["data_abs_max"])
+                except (TypeError, ValueError):
+                    violations.append("热图色阶边界 heatmap_vmax / data_abs_max 非有效数值")
+                else:
+                    if not (math.isfinite(vmax) and math.isfinite(dmax)):
+                        violations.append("热图色阶边界包含非有限值（NaN/Inf）")
+                    elif vmax < dmax - 1e-12 and audit.get("explicit_clip_annotated") is not True:
+                        violations.append(
+                            f"热图色阶上限（{vmax}）小于真实数据绝对最大值（{dmax}）且未显式标注截断"
+                        )
+
+            omitted_opp = audit.get("omitted_opposing_members")
+            if omitted_opp is not None:
+                if isinstance(omitted_opp, bool) or not isinstance(omitted_opp, int) or omitted_opp != 0:
+                    violations.append(f"存在被隐瞒未披露的反向成员基因（omitted_opposing_members={omitted_opp!r}）")
+
+            src_data = audit.get("source_data")
+            if isinstance(src_data, str) and src_data.strip():
+                if Path(src_data.strip()).suffix.lower() in {".xlsx", ".xls"}:
+                    violations.append(f"绘图可重绘源数据指向禁止的 Excel 文件（{src_data}），须改用 CSV/TSV")
+
+            if violations:
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="FIGURE_FIDELITY_VIOLATION",
+                    reason=(
+                        f"图表保真度审计拦截：核心图 `{fig_id}`（运行 `{run_id}`）违反学术绘图保真度红线："
+                        + "；".join(violations)
+                        + "。"
+                    ),
+                    suggestion="请修正绘图脚本，确保不裁切显著点、图例覆盖全部颜色、横轴量纲统一、热图截断显式标注、不隐瞒反向成员并改用 CSV/TSV 可重绘源数据。",
+                    details={"run_id": run_id, "figure_id": fig_id, "violations": violations},
+                )
+
+
+def _match_filter_cell(cell_val: Any, expected: Any) -> bool:
+    """严格匹配 row_filter 单元格值，兼容字符串精确匹配与有限数值等价匹配。"""
+    if pd.isna(cell_val):
+        return expected is None or str(expected).strip() == ""
+    s_cell = str(cell_val).strip()
+    s_exp = str(expected).strip()
+    if s_cell == s_exp:
+        return True
+    try:
+        f_cell = float(s_cell)
+        f_exp = float(s_exp)
+        if math.isfinite(f_cell) and math.isfinite(f_exp):
+            return math.isclose(f_cell, f_exp, rel_tol=1e-9, abs_tol=1e-12)
+    except (TypeError, ValueError):
+        pass
+    return False
+
+
+def _extract_finding_text_for_binding(
+    spec: dict[str, Any],
+    category: str,
+    finding_index: int,
+) -> str | None:
+    """根据 (finding_category, finding_index) 读取 report_spec 中对应的自由正文与标题。"""
+    field_map = {
+        "confirmed": "confirmed_findings",
+        "exploratory": "exploratory_clues",
+        "negative": "negative_results",
+    }
+    field = field_map.get(category)
+    if not field:
+        return None
+    items = spec.get(field) or []
+    if not isinstance(items, list) or finding_index < 0 or finding_index >= len(items):
+        return None
+    item = items[finding_index]
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, dict):
+        title = str(item.get("title") or "").strip()
+        body = str(item.get("text") or "").strip()
+        return f"{title} {body}".strip()
+    return None
+
+
+def _validate_and_resolve_fact_bindings(
+    spec: dict[str, Any],
+    validated_runs: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """formal 模式门禁 2：核验 fact_bindings 唯一命中底表、禁回退原始 P、拦截正表矛盾并生成不可覆写事实卡。"""
+    raw_bindings = spec.get("fact_bindings")
+    if not isinstance(raw_bindings, list) or len(raw_bindings) == 0:
+        raise PlottingError(
+            exit_code=EXIT_DATA,
+            error_code="FACT_BINDINGS_REQUIRED",
+            reason="正式模式（`--mode formal`）必须在 `report_spec.json` 中提供非空 `fact_bindings` 底表绑定列表。",
+            suggestion="请为每条核心发现配置 `fact_bindings`（指定 run_id、table、row_filter、effect_col、fdr_col 等字段），以便由程序直接从底表生成锁定事实卡。",
+        )
+
+    # 索引所有已通过前置校验的底表：按 (run_id, 规范相对路径) 与 (run_id, 文件名)
+    tables_by_run_ref: dict[tuple[str, str], Path] = {}
+    tables_by_run_name: dict[tuple[str, str], list[Path]] = {}
+    for run in validated_runs:
+        rid = str(run["run_id"])
+        for t in run["tables"]:
+            ref_norm = str(t["ref"]).replace("\\", "/").lstrip("./")
+            src_p: Path = t["source_path"]
+            tables_by_run_ref[(rid, ref_norm)] = src_p
+            tables_by_run_name.setdefault((rid, src_p.name), []).append(src_p)
+
+    table_cache: dict[Path, pd.DataFrame] = {}
+    resolved_cards: list[dict[str, Any]] = []
+
+    for b_idx, binding in enumerate(raw_bindings, 1):
+        if not isinstance(binding, dict):
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="INVALID_FACT_BINDING",
+                reason=f"`fact_bindings` 第 {b_idx} 项格式非法，必须是对象（字典）。",
+                suggestion="请按接口契约 §5.2 为每条绑定提供完整对象。",
+            )
+        binding_id = str(binding.get("binding_id") or f"binding_{b_idx:02d}").strip()
+        finding_category = str(binding.get("finding_category") or "").strip()
+        if finding_category not in ALLOWED_BINDING_CATEGORIES:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="INVALID_FACT_BINDING",
+                reason=f"绑定 `{binding_id}` 的 `finding_category`（{finding_category!r}）非法。",
+                suggestion="请将 `finding_category` 设为 confirmed、exploratory、inconclusive 或 negative。",
+                details={"binding_id": binding_id},
+            )
+        finding_index = binding.get("finding_index")
+        if isinstance(finding_index, bool) or not isinstance(finding_index, int) or finding_index < 0:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="INVALID_FACT_BINDING",
+                reason=f"绑定 `{binding_id}` 的 `finding_index` 必须为非负整数。",
+                suggestion="请填写对应发现条目在数组中的 0 起始索引。",
+                details={"binding_id": binding_id},
+            )
+
+        run_id = str(binding.get("run_id") or "").strip()
+        table_ref = str(binding.get("table") or "").strip().replace("\\", "/").lstrip("./")
+        row_filter = binding.get("row_filter")
+        effect_col = str(binding.get("effect_col") or "").strip()
+        fdr_col = str(binding.get("fdr_col") or "bh_fdr").strip()
+        ci_lower_col = str(binding.get("ci_lower_col") or "").strip()
+        ci_upper_col = str(binding.get("ci_upper_col") or "").strip()
+
+        if not run_id or not table_ref or not effect_col or not isinstance(row_filter, dict) or not row_filter:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="INVALID_FACT_BINDING",
+                reason=f"绑定 `{binding_id}` 缺少必填字段（run_id / table / 非空 row_filter / effect_col）。",
+                suggestion="请补齐该条底表绑定的必填定位字段后重试。",
+                details={"binding_id": binding_id},
+            )
+
+        if fdr_col.lower() in RAW_PVALUE_COL_NAMES:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="FACT_BINDING_FDR_MISSING",
+                reason=(
+                    f"绑定 `{binding_id}` 将 `fdr_col` 设为未校正原始 P 值列 `{fdr_col}`，"
+                    "正式模式严禁以原始 P 值替代多重检验校正后的 BH-FDR。"
+                ),
+                suggestion="请确保底表包含校正后的 FDR 列（默认 `bh_fdr`），并在 `fact_bindings` 中指向该 FDR 列。",
+                details={"binding_id": binding_id, "fdr_col": fdr_col},
+            )
+
+        table_path = tables_by_run_ref.get((run_id, table_ref))
+        if table_path is None:
+            name_cands = tables_by_run_name.get((run_id, Path(table_ref).name), [])
+            if len(name_cands) == 1:
+                table_path = name_cands[0]
+        if table_path is None:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="FACT_BINDING_NOT_UNIQUE",
+                reason=f"绑定 `{binding_id}` 指向的底表 `{run_id}:{table_ref}` 未在已校验的上游 `run_meta.json` 中找到。",
+                suggestion="请检查 `run_id` 与 `table` 路径是否与 `run_meta.json` 中登记的底表完全一致。",
+                details={"binding_id": binding_id, "run_id": run_id, "table": table_ref},
+            )
+
+        if table_path not in table_cache:
+            sep = "\t" if table_path.suffix.lower() == ".tsv" else ","
+            try:
+                table_cache[table_path] = pd.read_csv(table_path, sep=sep, encoding="utf-8-sig")
+            except Exception as exc:
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="FACT_BINDING_TABLE_UNREADABLE",
+                    reason=f"无法读取绑定 `{binding_id}` 指向的统计底表 `{table_path.name}`：{exc}",
+                    suggestion="请确认该底表为规范的 UTF-8 CSV/TSV 文件后重试。",
+                    details={"binding_id": binding_id, "table": table_ref},
+                ) from exc
+        df = table_cache[table_path]
+
+        # 按 row_filter 精准过滤，必须严格唯一命中 1 行
+        mask = pd.Series(True, index=df.index)
+        for col, exp_val in row_filter.items():
+            if col not in df.columns:
+                mask = pd.Series(False, index=df.index)
+                break
+            col_matches = df[col].map(lambda v, e=exp_val: _match_filter_cell(v, e))
+            mask &= col_matches
+        matched = df[mask]
+        if len(matched) != 1:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="FACT_BINDING_NOT_UNIQUE",
+                reason=(
+                    f"绑定 `{binding_id}` 在底表 `{table_ref}` 中按 `row_filter={row_filter}` 命中了 "
+                    f"{len(matched)} 行（正式模式要求严格唯一命中 1 行，禁止 0 行或多行模糊匹配）。"
+                ),
+                suggestion="请细化 `row_filter` 键（例如同时指定 endpoint、model、feature）使之唯一锁定底表中的 1 行。",
+                details={"binding_id": binding_id, "matched_rows": int(len(matched)), "row_filter": row_filter},
+            )
+        row = matched.iloc[0]
+
+        # 核查 fdr_col 存在，严禁缺失时静默回退到原始 p_value
+        if fdr_col not in df.columns:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="FACT_BINDING_FDR_MISSING",
+                reason=(
+                    f"绑定 `{binding_id}` 指向的底表 `{table_ref}` 缺少多重检验校正列 `{fdr_col}`，"
+                    "正式模式严禁在缺失 BH-FDR 时自动回退使用未校正的原始 `p_value`。"
+                ),
+                suggestion="请在上游计算中输出完整的 `bh_fdr` 列后再签发正式报告。",
+                details={"binding_id": binding_id, "table": table_ref, "fdr_col": fdr_col},
+            )
+        if effect_col not in df.columns:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="FACT_BINDING_NON_FINITE",
+                reason=f"绑定 `{binding_id}` 指定的效应量列 `{effect_col}` 不存在于底表 `{table_ref}` 中。",
+                suggestion="请核对 `effect_col` 与统计底表列名是否一致。",
+                details={"binding_id": binding_id, "effect_col": effect_col},
+            )
+        if ci_lower_col and ci_lower_col not in df.columns:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="FACT_BINDING_NON_FINITE",
+                reason=f"绑定 `{binding_id}` 指定的置信区间下界列 `{ci_lower_col}` 不存在于底表 `{table_ref}` 中。",
+                suggestion="请核对 `ci_lower_col` 与统计底表列名是否一致。",
+                details={"binding_id": binding_id, "ci_lower_col": ci_lower_col},
+            )
+        if ci_upper_col and ci_upper_col not in df.columns:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="FACT_BINDING_NON_FINITE",
+                reason=f"绑定 `{binding_id}` 指定的置信区间上界列 `{ci_upper_col}` 不存在于底表 `{table_ref}` 中。",
+                suggestion="请核对 `ci_upper_col` 与统计底表列名是否一致。",
+                details={"binding_id": binding_id, "ci_upper_col": ci_upper_col},
+            )
+
+        def _parse_finite(
+            col_name: str,
+            label_cn: str,
+            *,
+            _row: Any = row,
+            _binding_id: str = binding_id,
+        ) -> float:
+            raw_v = _row[col_name]
+            try:
+                num = float(raw_v)
+            except (TypeError, ValueError) as exc:
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="FACT_BINDING_NON_FINITE",
+                    reason=f"绑定 `{_binding_id}` 的{label_cn}列 `{col_name}` 取值 `{raw_v}` 不是有效数值。",
+                    suggestion="请核查上游统计底表是否因样本不足或矩阵奇异产生了无效值，勿强行纳入正式结论。",
+                    details={"binding_id": _binding_id, "column": col_name},
+                ) from exc
+            if not math.isfinite(num):
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="FACT_BINDING_NON_FINITE",
+                    reason=f"绑定 `{_binding_id}` 的{label_cn}列 `{col_name}` 为非有限值（NaN/Inf），禁止签发正式报告。",
+                    suggestion="请先排查上游统计模型为何输出 NaN/Inf（如秩亏或高杠杆失效），不得将无效推断写入正式结论。",
+                    details={"binding_id": _binding_id, "column": col_name},
+                )
+            return num
+
+        effect_val = _parse_finite(effect_col, "效应量")
+        fdr_val = _parse_finite(fdr_col, "BH-FDR")
+        if fdr_val < 0.0 or fdr_val > 1.0:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="FACT_BINDING_NON_FINITE",
+                reason=f"绑定 `{binding_id}` 的 `{fdr_col}` 取值 {fdr_val} 超出合法概率区间 [0, 1]。",
+                suggestion="请检查底表中的 FDR 列数值是否损坏或错列。",
+                details={"binding_id": binding_id, "fdr_value": fdr_val},
+            )
+
+        ci_lower_val = _parse_finite(ci_lower_col, "95% CI 下界") if ci_lower_col else None
+        ci_upper_val = _parse_finite(ci_upper_col, "95% CI 上界") if ci_upper_col else None
+
+        is_ratio = _is_ratio_effect_col(effect_col)
+        null_val = 1.0 if is_ratio else 0.0
+        if effect_val > null_val:
+            derived_direction = "positive"
+        elif effect_val < null_val:
+            derived_direction = "negative"
+        else:
+            derived_direction = "neutral"
+        derived_significant = bool(fdr_val < 0.05)
+
+        # 矛盾拦截 ①：claimed_significant 为真或归入 confirmed，但底表 BH-FDR >= 0.05
+        claimed_sig = binding.get("claimed_significant")
+        if (claimed_sig is True or finding_category == "confirmed") and not derived_significant:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="CLAIM_CONTRADICTS_TABLE",
+                reason=(
+                    f"结论与底表矛盾拦截：绑定 `{binding_id}` 宣称统计显著或归为已确认发现，"
+                    f"但底表 `{table_ref}` 对应行的 `{fdr_col}` = {_format_locked_number(fdr_val)}（>= 0.05，未达显著）。"
+                ),
+                suggestion="请将不显著结果如实降级为探索性线索或阴性/证据不足结论，并将 `claimed_significant` 设为 false。",
+                details={
+                    "binding_id": binding_id,
+                    "fdr_col": fdr_col,
+                    "fdr_value": fdr_val,
+                    "finding_category": finding_category,
+                },
+            )
+
+        # 矛盾拦截 ②：claimed_direction 与底表效应方向相反
+        claimed_dir = str(binding.get("claimed_direction") or "").strip().lower()
+        if claimed_dir:
+            if claimed_dir not in ALLOWED_DIRECTIONS:
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="INVALID_FACT_BINDING",
+                    reason=f"绑定 `{binding_id}` 的 `claimed_direction`（{claimed_dir!r}）非法。",
+                    suggestion="请将 `claimed_direction` 设为 positive、negative 或 neutral。",
+                    details={"binding_id": binding_id},
+                )
+            if claimed_dir in {"positive", "negative"} and derived_direction != claimed_dir:
+                raise PlottingError(
+                    exit_code=EXIT_DATA,
+                    error_code="CLAIM_CONTRADICTS_TABLE",
+                    reason=(
+                        f"结论与底表矛盾拦截：绑定 `{binding_id}` 宣称方向为 `{claimed_dir}`，"
+                        f"但底表 `{effect_col}` = {_format_locked_number(effect_val)}（无效值界线 {null_val}），"
+                        f"真实方向为 `{derived_direction}`。"
+                    ),
+                    suggestion="请严格按底表效应量真实方向修正 `claimed_direction` 及报告正文描述。",
+                    details={
+                        "binding_id": binding_id,
+                        "claimed_direction": claimed_dir,
+                        "derived_direction": derived_direction,
+                        "effect_value": effect_val,
+                    },
+                )
+
+        # 矛盾拦截 ④：底表 BH-FDR >= 0.05 但对应 finding 自由文本含未被否定词修饰的强显著断言词
+        if not derived_significant:
+            finding_text = _extract_finding_text_for_binding(spec, finding_category, finding_index)
+            if finding_text:
+                hit_phrase = _has_unnegated_strong_significance_claim(finding_text)
+                if hit_phrase is not None:
+                    raise PlottingError(
+                        exit_code=EXIT_DATA,
+                        error_code="CLAIM_CONTRADICTS_TABLE",
+                        reason=(
+                            f"结论与底表矛盾拦截：绑定 `{binding_id}` 对应的底表 `{fdr_col}` = "
+                            f"{_format_locked_number(fdr_val)}（>= 0.05，未达统计学显著），"
+                            f"但报告自由正文中仍出现未经否定修饰的强显著断言词“{hit_phrase}”。"
+                        ),
+                        suggestion="请修改报告正文中夸大显著性的措辞，客观写明“未达统计学显著”并改用克制的探索性表述。",
+                        details={
+                            "binding_id": binding_id,
+                            "fdr_value": fdr_val,
+                            "matched_phrase": hit_phrase,
+                        },
+                    )
+
+        n_patients_str: str | None = None
+        for n_cand in ("n_patients", "n", "n_samples"):
+            if n_cand in df.columns and pd.notna(row[n_cand]):
+                try:
+                    n_val = float(row[n_cand])
+                    if math.isfinite(n_val):
+                        n_patients_str = str(int(n_val)) if float(int(n_val)) == n_val else _format_locked_number(n_val)
+                        break
+                except (TypeError, ValueError):
+                    pass
+
+        n_events_str: str | None = None
+        for ev_cand in ("n_events", "events"):
+            if ev_cand in df.columns and pd.notna(row[ev_cand]):
+                try:
+                    ev_val = float(row[ev_cand])
+                    if math.isfinite(ev_val):
+                        n_events_str = str(int(ev_val)) if float(int(ev_val)) == ev_val else _format_locked_number(ev_val)
+                        break
+                except (TypeError, ValueError):
+                    pass
+
+        ci_display = (
+            f"[{_format_locked_number(ci_lower_val)}, {_format_locked_number(ci_upper_val)}]"
+            if (ci_lower_val is not None and ci_upper_val is not None)
+            else None
+        )
+        filter_summary = ", ".join(f"{k}={v}" for k, v in row_filter.items())
+
+        resolved_cards.append(
+            {
+                "binding_id": binding_id,
+                "finding_index": finding_index,
+                "finding_category": finding_category,
+                "run_id": run_id,
+                "table": table_ref,
+                "filter_summary": filter_summary,
+                "effect_col": effect_col,
+                "effect_value": effect_val,
+                "effect_display": _format_locked_number(effect_val),
+                "fdr_col": fdr_col,
+                "fdr_value": fdr_val,
+                "fdr_display": _format_locked_number(fdr_val),
+                "ci_display": ci_display,
+                "n_patients": n_patients_str,
+                "n_events": n_events_str,
+                "null_value": null_val,
+                "derived_direction": derived_direction,
+                "derived_direction_label": DIRECTION_LABELS[derived_direction],
+                "derived_significant": derived_significant,
+                "derived_sig_label": (
+                    "达统计学显著（BH-FDR < 0.05）"
+                    if derived_significant
+                    else "未达统计学显著（BH-FDR >= 0.05）"
+                ),
+            }
+        )
+
+    # 矛盾拦截 ③：verdict == "confirmed" 但没有任何 confirmed 绑定满足 BH-FDR < 0.05
+    if spec["verdict"].strip() == "confirmed":
+        has_valid_confirmed = any(
+            c["finding_category"] == "confirmed" and c["derived_significant"]
+            for c in resolved_cards
+        )
+        if not has_valid_confirmed:
+            raise PlottingError(
+                exit_code=EXIT_DATA,
+                error_code="CLAIM_CONTRADICTS_TABLE",
+                reason=(
+                    "结论与底表矛盾拦截：报告综合裁决设为 `confirmed`（已确认发现），"
+                    "但 `fact_bindings` 中没有任何一条归属 `confirmed` 的底表绑定满足 `BH-FDR < 0.05`。"
+                ),
+                suggestion="请确认已绑定至少 1 条 BH-FDR < 0.05 的主验证底表行，或将 `verdict` 下调为 `exploratory` / `inconclusive` / `negative_stop`。",
+            )
+
+    return resolved_cards
 
 
 # ---------------------------------------------------------------------------
@@ -940,9 +1722,9 @@ def _normalize_finding_entries(
     category: str,
     category_label: str,
 ) -> list[dict[str, Any]]:
-    """统一将纯字符串或结构化发现对象标准化为带可选图 ID 列表的条目。"""
+    """统一将纯字符串或结构化发现对象标准化为带可选图 ID 列表与原始下标的条目。"""
     normalized: list[dict[str, Any]] = []
-    for item in raw_items:
+    for orig_idx, item in enumerate(raw_items):
         if isinstance(item, str):
             text = item.strip()
             if not text:
@@ -951,9 +1733,11 @@ def _normalize_finding_entries(
                 {
                     "category": category,
                     "category_label": category_label,
+                    "orig_index": orig_idx,
                     "title": "",
                     "text": text,
                     "figure_ids": [],
+                    "fact_cards": [],
                 }
             )
         elif isinstance(item, dict):
@@ -973,9 +1757,11 @@ def _normalize_finding_entries(
                 {
                     "category": category,
                     "category_label": category_label,
+                    "orig_index": orig_idx,
                     "title": title,
                     "text": text,
                     "figure_ids": fids,
+                    "fact_cards": [],
                 }
             )
     return normalized
@@ -1052,8 +1838,9 @@ def _validate_finding_figure_refs(
 def _prepare_findings_and_figures(
     spec: dict[str, Any],
     archived_figures: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """将核心发现与图表一一绑定并分配连续中文图号（图 1、图 2…），按 run_id:figure_id 索引防多队列串图。"""
+    locked_fact_cards: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """将核心发现与图表、程序锁定事实卡一一绑定并分配连续中文图号（图 1、图 2…）。"""
     verdict = spec["verdict"].strip()
     is_stop = verdict == "negative_stop"
     figure_notes = spec.get("figure_notes") or {}
@@ -1102,9 +1889,11 @@ def _prepare_findings_and_figures(
             {
                 "category": "negative",
                 "category_label": "阴性止损结论",
+                "orig_index": -1,
                 "title": "",
                 "text": "暂无可靠阳性发现，合格公开队列未支持或已排除预设有效效应，原研究假说不成立，建议叫停止损。",
                 "figure_ids": [],
+                "fact_cards": [],
             }
         )
     elif verdict == "inconclusive":
@@ -1112,9 +1901,11 @@ def _prepare_findings_and_figures(
             {
                 "category": "inconclusive",
                 "category_label": "证据不足 / 暂无法裁决",
+                "orig_index": -1,
                 "title": "",
                 "text": "现有公开队列数据未提供足够证据支持原假说（统计学不显著不自动等同于证明假说错误），暂无法裁决。",
                 "figure_ids": [],
+                "fact_cards": [],
             }
         )
     else:
@@ -1122,13 +1913,27 @@ def _prepare_findings_and_figures(
             {
                 "category": "exploratory",
                 "category_label": "阶段说明",
+                "orig_index": -1,
                 "title": "",
                 "text": "当前暂无满足全部主验证门槛的已确认发现，以下结果仅作为探索性线索参考。",
                 "figure_ids": [],
+                "fact_cards": [],
             }
         )
     findings.extend(clues)
     findings.extend(negatives)
+
+    # 挂载程序生成的底表锁定事实卡到对应 finding；未匹配到具体条目的归入 unlinked_fact_cards
+    finding_lookup: dict[tuple[str, int], dict[str, Any]] = {
+        (f["category"], f["orig_index"]): f for f in findings if f.get("orig_index", -1) >= 0
+    }
+    unlinked_fact_cards: list[dict[str, Any]] = []
+    for card in locked_fact_cards or []:
+        target_f = finding_lookup.get((card["finding_category"], card["finding_index"]))
+        if target_f is not None:
+            target_f["fact_cards"].append(card)
+        else:
+            unlinked_fact_cards.append(card)
 
     # 按在核心发现中首次出现的顺序分配连续中文图号（图 1、图 2...）
     assigned_num: dict[str, int] = {}
@@ -1157,7 +1962,7 @@ def _prepare_findings_and_figures(
             fig_obj["fig_num"] = assigned_num[q_key]
             unlinked_figures.append(fig_obj)
 
-    return findings, unlinked_figures
+    return findings, unlinked_figures, unlinked_fact_cards
 
 
 def _build_remaining_sections(spec: dict[str, Any]) -> list[tuple[str, list[str]]]:
@@ -1248,16 +2053,39 @@ def _render_md_figure_block(fig: dict[str, Any]) -> list[str]:
     ]
 
 
+def _render_md_fact_card(card: dict[str, Any]) -> list[str]:
+    parts = [f"{card['effect_col']} = {card['effect_display']}"]
+    if card.get("ci_display"):
+        parts.append(f"95% CI = {card['ci_display']}")
+    parts.append(f"{card['fdr_col']} = {card['fdr_display']}")
+    if card.get("n_patients"):
+        parts.append(f"N = {card['n_patients']}")
+    if card.get("n_events"):
+        parts.append(f"事件数 = {card['n_events']}")
+    return [
+        f"> **【底表锁定统计事实卡｜{card['binding_id']}（程序自动生成·不可覆写）】**",
+        f"> 来源：`{card['run_id']}` / `{card['table']}`（筛选条件：`{card['filter_summary']}`）",
+        f"> 核心指标：{' ｜ '.join(parts)}",
+        f"> 程序判定：{card['derived_direction_label']} ｜ {card['derived_sig_label']}",
+        "",
+    ]
+
+
 def _render_markdown(
     spec: dict[str, Any],
     findings: list[dict[str, Any]],
     unlinked_figures: list[dict[str, Any]],
     remaining_sections: list[tuple[str, list[str]]],
     archived_tables: list[dict[str, Any]],
+    *,
+    delivery_mode: str = "compat",
+    unlinked_fact_cards: list[dict[str, Any]] | None = None,
 ) -> str:
+    mode_banner = DELIVERY_MODE_BANNERS[delivery_mode]
     lines: list[str] = [
         f"# {spec['project_title']}",
         "",
+        f"- **交付模式**：{mode_banner}（`{delivery_mode}`）",
         f"- **研究问题**：{spec['research_question']}",
         f"- **综合结论分级**：{VERDICT_LABELS[spec['verdict']]}",
         f"- **生成时间（UTC）**：{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}",
@@ -1270,15 +2098,18 @@ def _render_markdown(
 
     for entry in findings:
         figs = entry["figures"]
+        cards = entry.get("fact_cards") or []
         fig_ref_suffix = (
             "（见" + "、".join(f"图 {f['fig_num']}" for f in figs) + "）" if figs else ""
         )
         title_part = f"｜{entry['title']}" if entry["title"] else ""
-        if figs:
+        if figs or cards:
             lines.append(f"### 【{entry['category_label']}】{title_part}{fig_ref_suffix}")
             lines.append("")
             lines.append(entry["text"])
             lines.append("")
+            for card in cards:
+                lines.extend(_render_md_fact_card(card))
             for fig in figs:
                 lines.extend(_render_md_figure_block(fig))
         else:
@@ -1286,6 +2117,12 @@ def _render_markdown(
             lead = f"{entry['title']}：" if entry["title"] else ""
             lines.append(f"- {prefix}{lead}{entry['text']}")
             lines.append("")
+
+    if unlinked_fact_cards:
+        lines.append("### 其他底表锁定统计事实卡")
+        lines.append("")
+        for card in unlinked_fact_cards:
+            lines.extend(_render_md_fact_card(card))
 
     if unlinked_figures:
         lines.append("### 配套核心图表与读图说明")
@@ -1376,6 +2213,26 @@ def _render_html_figure_card(fig: dict[str, Any], png_data_uri: str) -> str:
     return f"{prefix}{png_data_uri}{suffix}"
 
 
+def _render_html_fact_card(card: dict[str, Any]) -> str:
+    parts = [f"{card['effect_col']} = {card['effect_display']}"]
+    if card.get("ci_display"):
+        parts.append(f"95% CI = {card['ci_display']}")
+    parts.append(f"{card['fdr_col']} = {card['fdr_display']}")
+    if card.get("n_patients"):
+        parts.append(f"N = {card['n_patients']}")
+    if card.get("n_events"):
+        parts.append(f"事件数 = {card['n_events']}")
+    sig_cls = "fact-sig-yes" if card["derived_significant"] else "fact-sig-no"
+    return redact_text(
+        '        <div class="fact-card">\n'
+        f'          <div class="fact-card-title">底表锁定统计事实卡｜{_esc(card["binding_id"])}（程序自动生成·不可覆写）</div>\n'
+        f'          <div class="fact-card-meta">来源：{_esc(card["run_id"])} / {_esc(card["table"])}（{_esc(card["filter_summary"])}）</div>\n'
+        f'          <div class="fact-card-metrics">{_esc(" ｜ ".join(parts))}</div>\n'
+        f'          <div class="fact-card-verdict">程序判定：{_esc(card["derived_direction_label"])} ｜ <span class="{sig_cls}">{_esc(card["derived_sig_label"])}</span></div>\n'
+        "        </div>"
+    )
+
+
 def _render_html(
     spec: dict[str, Any],
     findings: list[dict[str, Any]],
@@ -1383,9 +2240,14 @@ def _render_html(
     remaining_sections: list[tuple[str, list[str]]],
     archived_tables: list[dict[str, Any]],
     png_data_uris: dict[str, str],
+    *,
+    delivery_mode: str = "compat",
+    unlinked_fact_cards: list[dict[str, Any]] | None = None,
 ) -> str:
     """生成离线自包含、图文紧贴一一对应、全量 html.escape 转义防 XSS 的中文报告 HTML。"""
     verdict = spec["verdict"].strip()
+    mode_banner = DELIVERY_MODE_BANNERS[delivery_mode]
+    mode_badge_cls = "mode-formal" if delivery_mode == "formal" else "mode-compat"
     badge_class = {
         "confirmed": "badge-confirmed",
         "exploratory": "badge-exploratory",
@@ -1403,6 +2265,7 @@ def _render_html(
     for entry in findings:
         tag_cls = cat_badge_map.get(entry["category"], "tag-exploratory")
         figs = entry["figures"]
+        cards = entry.get("fact_cards") or []
         fig_ref = (
             "（见" + "、".join(f"图 {f['fig_num']}" for f in figs) + "）" if figs else ""
         )
@@ -1416,10 +2279,22 @@ def _render_html(
             "        </div>\n"
             f'        <p class="finding-text">{_esc(entry["text"])}</p>\n'
         )
+        cards_html = "\n".join(_render_html_fact_card(c) for c in cards)
         figs_html = "\n".join(
             _render_html_figure_card(f, png_data_uris.get(f["rel_png"], "")) for f in figs
         )
-        finding_blocks.append(block_head + (f"{figs_html}\n" if figs_html else "") + "      </div>")
+        inner_parts = [p for p in (cards_html, figs_html) if p]
+        finding_blocks.append(
+            block_head + ("\n".join(inner_parts) + "\n" if inner_parts else "") + "      </div>"
+        )
+
+    if unlinked_fact_cards:
+        unlinked_cards_head = (
+            '      <div class="finding-block">\n'
+            '        <div class="finding-head"><span class="finding-title">其他底表锁定统计事实卡</span></div>\n'
+        )
+        unlinked_cards_html = "\n".join(_render_html_fact_card(c) for c in unlinked_fact_cards)
+        finding_blocks.append(f"{unlinked_cards_head}{unlinked_cards_html}\n      </div>")
 
     if unlinked_figures:
         unlinked_head = (
@@ -1528,6 +2403,31 @@ def _render_html(
     .badge-exploratory {{ background: #fef9e7; color: #7d6608; border: 1px solid #f9e79f; }}
     .badge-inconclusive {{ background: #eef2f6; color: #34495e; border: 1px solid #bfc9d4; }}
     .badge-stop {{ background: #fdedec; color: #922b21; border: 1px solid #f5b7b1; }}
+    .mode-banner {{
+      display: inline-block;
+      padding: 3px 10px;
+      border-radius: 4px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      margin-bottom: 8px;
+    }}
+    .mode-compat {{ background: #fff4e5; color: #8a4b08; border: 1px solid #f3c68f; }}
+    .mode-formal {{ background: #e8f4fd; color: #154360; border: 1px solid #a9cce3; }}
+    .fact-card {{
+      background: #f4f8fb;
+      border: 1px solid #c5d9e8;
+      border-left: 4px solid #1f4e79;
+      border-radius: 5px;
+      padding: 10px 14px;
+      margin: 8px 0 10px;
+      font-size: 0.88rem;
+    }}
+    .fact-card-title {{ font-weight: 700; color: var(--accent); margin-bottom: 4px; }}
+    .fact-card-meta {{ color: var(--muted); font-size: 0.82rem; margin-bottom: 4px; }}
+    .fact-card-metrics {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 600; margin-bottom: 4px; }}
+    .fact-card-verdict {{ font-size: 0.86rem; }}
+    .fact-sig-yes {{ color: #145a32; font-weight: 700; }}
+    .fact-sig-no {{ color: #7d6608; font-weight: 700; }}
     .card {{
       background: var(--card);
       border: 1px solid var(--border);
@@ -1607,6 +2507,7 @@ def _render_html(
 <body>
   <div class="container">
     <header>
+      <div class="mode-banner {mode_badge_cls}">{_esc(mode_banner)}（{_esc(delivery_mode)}）</div>
       <h1>{_esc(spec['project_title'])}</h1>
       <p class="meta-line"><strong>研究问题：</strong>{_esc(spec['research_question'])}</p>
       <p class="meta-line"><strong>生成时间：</strong>{_esc(generated_utc)}</p>
@@ -1687,12 +2588,29 @@ def cmd_report(args: argparse.Namespace) -> int:
 
     spec_path = Path(args.summary_spec)
     out_dir = Path(args.output_dir)
+    delivery_mode = str(getattr(args, "mode", "compat") or "compat").strip().lower()
+    if delivery_mode not in ALLOWED_DELIVERY_MODES:
+        raise PlottingError(
+            exit_code=EXIT_ARG,
+            error_code="INVALID_DELIVERY_MODE",
+            reason=f"不支持的交付模式：`{delivery_mode}`，仅支持 compat 或 formal。",
+            suggestion="请将 `--mode` 设为 `compat` 或 `formal`。",
+        )
 
-    # 阶段 1：严格前置全量校验（先拦输出目录 symlink，再校验规范、上游资产与图文绑定，未通过不建目录不留脏文件）
+    # 阶段 1：严格前置全量校验（先拦输出目录 symlink，再校验规范、上游资产、图文绑定与 formal 证据链，未通过不建目录不留脏文件）
     _assert_safe_write_target(out_dir, out_dir.name)
     spec = _validate_summary_spec(spec_path)
     validated_runs = _load_and_validate_runs(run_paths, explicit_roots, out_dir)
     _validate_finding_figure_refs(spec, validated_runs)
+
+    redteam_record: dict[str, Any] | None = None
+    locked_fact_cards: list[dict[str, Any]] = []
+    if delivery_mode == "formal":
+        redteam_record = _validate_redteam_review(
+            getattr(args, "redteam_review", None), validated_runs
+        )
+        _validate_formal_runs_and_figure_audits(validated_runs)
+        locked_fact_cards = _validate_and_resolve_fact_bindings(spec, validated_runs)
 
     bundle_dir = out_dir / "audit_bundle"
     bundle_tables_dir = bundle_dir / "tables"
@@ -1809,9 +2727,19 @@ def cmd_report(args: argparse.Namespace) -> int:
         label=manifest_path.name,
     )
 
-    findings, unlinked_figures = _prepare_findings_and_figures(spec, archived_figures)
+    findings, unlinked_figures, unlinked_fact_cards = _prepare_findings_and_figures(
+        spec, archived_figures, locked_fact_cards
+    )
     remaining_sections = _build_remaining_sections(spec)
-    md_text = _render_markdown(spec, findings, unlinked_figures, remaining_sections, archived_tables)
+    md_text = _render_markdown(
+        spec,
+        findings,
+        unlinked_figures,
+        remaining_sections,
+        archived_tables,
+        delivery_mode=delivery_mode,
+        unlinked_fact_cards=unlinked_fact_cards,
+    )
     html_text = _render_html(
         spec,
         findings,
@@ -1819,14 +2747,18 @@ def cmd_report(args: argparse.Namespace) -> int:
         remaining_sections,
         archived_tables,
         inline_png_data_uris,
+        delivery_mode=delivery_mode,
+        unlinked_fact_cards=unlinked_fact_cards,
     )
 
     _write_text_utf8(report_md, md_text, label=report_md.name)
     _write_text_utf8(report_html, html_text, label=report_html.name, redact=False)
 
-    summary = {
+    summary: dict[str, Any] = {
         "ok": True,
         "schema_version": "1.0",
+        "delivery_mode": delivery_mode,
+        "delivery_mode_label": DELIVERY_MODE_BANNERS[delivery_mode],
         "project_title": redact_text(spec["project_title"]),
         "verdict": spec["verdict"].strip(),
         "verdict_label": VERDICT_LABELS[spec["verdict"].strip()],
@@ -1844,6 +2776,9 @@ def cmd_report(args: argparse.Namespace) -> int:
             "agent_summary": str(summary_path),
         },
     }
+    if delivery_mode == "formal":
+        summary["redteam_review_status"] = str((redteam_record or {}).get("status", ""))
+        summary["n_fact_bindings"] = len(locked_fact_cards)
     _write_text_utf8(
         summary_path,
         json.dumps(redact_obj(summary), ensure_ascii=False, indent=2) + "\n",
@@ -1888,6 +2823,17 @@ def build_parser() -> FriendlyArgumentParser:
         action="append",
         nargs="+",
         help="允许引用资产的根目录白名单（默认各 run_meta.json 所在目录与输出目录）",
+    )
+    p_rep.add_argument(
+        "--mode",
+        default="compat",
+        choices=ALLOWED_DELIVERY_MODES,
+        help="报告交付模式：compat（默认，兼容旧资产并标注未完整核验）或 formal（强制全量证据链与红队审稿门禁）",
+    )
+    p_rep.add_argument(
+        "--redteam-review",
+        default=None,
+        help="独立只读对抗审计记录 JSON 路径（formal 模式必填）",
     )
     p_rep.add_argument("--json", action="store_true", help="以结构化 JSON 格式输出到 stdout")
 

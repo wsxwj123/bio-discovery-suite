@@ -56,7 +56,7 @@ def test_pyproject_toml_pep621_and_permissive_only() -> None:
 
     # Python 3.10 兼容解析：检查核心字段与依赖声明
     assert 'name = "bio-discovery-suite"' in raw
-    assert 'version = "0.1.1"' in raw
+    assert 'version = "0.2.0"' in raw
     assert 'license = "MIT"' in raw
     assert 'requires-python = ">=3.10"' in raw
     assert "pydeseq2>=0.5.0,<0.7.0" in raw
@@ -2363,3 +2363,310 @@ def test_v012_fake_png_blocked_preflight_and_unlinked_figure_inlined(
     assert img_srcs[0].startswith("data:image/png;base64,iVBORw0KGgo")
     decoded = base64.b64decode(img_srcs[0].split(",", 1)[1], validate=True)
     assert hashlib.sha256(decoded).hexdigest() == hashlib.sha256(expected_bytes).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# 8. v0.2.0 专项白盒单测：cohort 分选腔室核查与 plotting formal 证据链门禁
+# ---------------------------------------------------------------------------
+
+
+def test_v020_cohort_cell_sorting_audit_orthogonal_and_capability_downgrade(
+    tmp_path: Path,
+) -> None:
+    """验证分选策略×测序材料正交双维度判定、capabilities['scrna'] 同步降级/阻断与 group_value_counts。"""
+    # 1) 不兼容腔室 + nuclei 正交共存
+    audit_incompat, warns_incompat = cohort._evaluate_cell_sorting_audit(
+        "cd45_enriched", "nuclei", "PMID:12345 FACS CD45+ snRNA-seq", "malignant_epithelial"
+    )
+    assert audit_incompat["cell_sorting"] == "cd45_enriched"
+    assert audit_incompat["sequencing_material"] == "nuclei"
+    assert audit_incompat["compartment_compatible"] is False
+    assert audit_incompat["recommendation_status"] == "incompatible_compartment"
+    assert any("不兼容" in w for w in warns_incompat)
+    assert any("nuclei" in w or "单细胞核" in w for w in warns_incompat)
+
+    caps = cohort._infer_capabilities({"scrna_counts"}, unique_patients=8, has_outcome=False)
+    assert caps["scrna"]["eligible"] is True and caps["scrna"]["mode"] == "standard"
+    cohort._apply_sorting_audit_to_capabilities(caps, audit_incompat)
+    assert caps["scrna"]["eligible"] is False
+    assert caps["scrna"]["mode"] == "incompatible_compartment"
+
+    # 2) unsorted 但缺 sorting_evidence -> 最高 exploratory_only；补齐证据 -> standard
+    audit_no_ev, _ = cohort._evaluate_cell_sorting_audit(
+        "unsorted", "whole_cell", "", "malignant_epithelial"
+    )
+    assert audit_no_ev["recommendation_status"] == "exploratory_only"
+    caps_no_ev = cohort._infer_capabilities({"scrna_counts"}, unique_patients=8, has_outcome=False)
+    cohort._apply_sorting_audit_to_capabilities(caps_no_ev, audit_no_ev)
+    assert caps_no_ev["scrna"]["mode"] == "exploratory_only"
+
+    audit_std, _ = cohort._evaluate_cell_sorting_audit(
+        "unsorted", "whole_cell", "GEO GSE152048 Methods", "malignant_epithelial"
+    )
+    assert audit_std["compartment_compatible"] is True
+    assert audit_std["recommendation_status"] == "standard"
+
+    # 3) group_value_counts 完整记录 NA / Other / Unknown
+    counts = cohort._compute_group_value_counts(
+        pd.Series(["Unknown", "Other", "control", "control", None, "  "])
+    )
+    assert counts == {"Unknown": 1, "Other": 1, "control": 2, "NA": 2}
+
+
+def _make_unit_formal_assets(
+    tmp_path: Path,
+    *,
+    audit_overrides: dict[str, Any] | None = None,
+    table_rows: list[dict[str, Any]] | None = None,
+) -> dict[str, Path]:
+    run_dir = tmp_path / "formal_run"
+    (run_dir / "tables").mkdir(parents=True, exist_ok=True)
+    (run_dir / "figures").mkdir(parents=True, exist_ok=True)
+    (run_dir / "inputs").mkdir(parents=True, exist_ok=True)
+
+    in_csv = run_dir / "inputs" / "expr.csv"
+    in_csv.write_text("gene,S1,S2\nG1,1.0,2.0\n", encoding="utf-8")
+
+    rows = table_rows or [
+        {
+            "endpoint": "OS",
+            "model": "multivariate",
+            "n_patients": 50,
+            "n_events": 22,
+            "hr": 0.62,
+            "ci_lower": 0.41,
+            "ci_upper": 0.93,
+            "beta": -0.48,
+            "p_value": 0.008,
+            "bh_fdr": 0.02,
+        },
+        {
+            "endpoint": "RFS",
+            "model": "multivariate",
+            "n_patients": 50,
+            "n_events": 14,
+            "hr": 1.15,
+            "ci_lower": 0.78,
+            "ci_upper": 1.69,
+            "beta": 0.14,
+            "p_value": 0.11,
+            "bh_fdr": 0.18,
+        },
+    ]
+    pd.DataFrame(rows).to_csv(run_dir / "tables" / "03_validation_results.csv", index=False)
+
+    png_path = run_dir / "figures" / "fig1.png"
+    Image.new("RGB", (600, 400), color=(30, 90, 150)).save(png_path, format="PNG", dpi=(300, 300))
+    svg_path = run_dir / "figures" / "fig1.svg"
+    svg_path.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="600" height="400"></svg>\n', encoding="utf-8")
+
+    audit: dict[str, Any] = {
+        "source_data": "tables/03_validation_results.csv",
+        "clipped_significant_points": 0,
+        "plotted_color_categories": ["High", "Low"],
+        "legend_color_categories": ["High", "Low"],
+        "x_axis_units": ["HR"],
+        "omitted_opposing_members": 0,
+    }
+    if audit_overrides:
+        audit.update(audit_overrides)
+
+    meta_path = run_dir / "run_meta.json"
+    meta_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "tool": "validation.py",
+                "run_id": "u_formal_1",
+                "seed": 42,
+                "parameters": {},
+                "input_files": [
+                    {
+                        "role": "matrix",
+                        "path": str(in_csv),
+                        "sha256": plotting._sha256_file(in_csv),
+                    }
+                ],
+                "tables": ["tables/03_validation_results.csv"],
+                "figures": [
+                    {
+                        "id": "fig1",
+                        "png": "figures/fig1.png",
+                        "svg": "figures/fig1.svg",
+                        "png_sha256": plotting._sha256_file(png_path),
+                        "svg_sha256": plotting._sha256_file(svg_path),
+                        "audit": audit,
+                    }
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    rt_path = tmp_path / "redteam.json"
+    rt_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "reviewer_isolated": True,
+                "status": "PASS",
+                "p0_open_count": 0,
+                "reviewed_runs": ["u_formal_1"],
+                "checklist": {f"c{i:02d}": True for i in range(1, 11)},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return {"meta": meta_path, "redteam": rt_path, "svg": svg_path, "in_csv": in_csv}
+
+
+def test_v020_plotting_formal_direction_nonfinite_fidelity_and_xss(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """白盒核查 formal 模式下方向相反、NaN 拦截、5 禁令细分、SVG 篡改、否定词放行与 HTML 事实卡 XSS 转义。"""
+    assets = _make_unit_formal_assets(tmp_path / "case_dir")
+
+    def _run_spec(spec_obj: dict[str, Any], out_name: str, meta_p: Path | None = None, rt_p: Path | None = None) -> tuple[int, dict[str, Any]]:
+        sp = tmp_path / f"{out_name}_spec.json"
+        sp.write_text(json.dumps(spec_obj, ensure_ascii=False), encoding="utf-8")
+        capsys.readouterr()
+        rc = plotting.main(
+            [
+                "report",
+                "--mode",
+                "formal",
+                "--redteam-review",
+                str(rt_p or assets["redteam"]),
+                "--runs",
+                str(meta_p or assets["meta"]),
+                "--summary-spec",
+                str(sp),
+                "--output-dir",
+                str(tmp_path / out_name),
+                "--json",
+            ]
+        )
+        out = capsys.readouterr().out
+        return rc, json.loads(out)
+
+    base_spec: dict[str, Any] = {
+        "project_title": "Formal 白盒校验",
+        "research_question": "检验保护性 HR 与次要终点未显著表述",
+        "verdict": "confirmed",
+        "verdict_summary": "OS 呈保护性负向关联，RFS 未达显著。",
+        "confirmed_findings": [
+            {"title": "OS 保护效应", "text": "高分与死亡风险降低相关。", "figure_id": "fig1"}
+        ],
+        "exploratory_clues": [
+            {"title": "RFS 探索", "text": "未观察到显著正相关，暂不作确证结论。", "figure_id": "fig1"}
+        ],
+        "negative_results": [],
+        "limitations_and_confounders": ["单测样本局限"],
+        "wetlab_priorities": ["小规模验证"],
+        "figure_notes": {"fig1": "森林图"},
+        "fact_bindings": [
+            {
+                "binding_id": "fb_os_<script>alert(1)</script>",
+                "finding_index": 0,
+                "finding_category": "confirmed",
+                "run_id": "u_formal_1",
+                "table": "tables/03_validation_results.csv",
+                "row_filter": {"endpoint": "OS", "model": "multivariate"},
+                "effect_col": "hr",
+                "fdr_col": "bh_fdr",
+                "ci_lower_col": "ci_lower",
+                "ci_upper_col": "ci_upper",
+                "claimed_significant": True,
+                "claimed_direction": "negative",
+            },
+            {
+                "binding_id": "fb_rfs",
+                "finding_index": 0,
+                "finding_category": "exploratory",
+                "run_id": "u_formal_1",
+                "table": "tables/03_validation_results.csv",
+                "row_filter": {"endpoint": "RFS", "model": "multivariate"},
+                "effect_col": "hr",
+                "fdr_col": "bh_fdr",
+                "ci_lower_col": "ci_lower",
+                "ci_upper_col": "ci_upper",
+                "claimed_significant": False,
+                "claimed_direction": "positive",
+            },
+        ],
+    }
+
+    # 1) 合法通过：否定词“未观察到显著正相关”放行 + HR=0.62 对应 negative + HTML 事实卡 XSS 全量转义
+    rc_ok, pay_ok = _run_spec(base_spec, "out_ok")
+    assert rc_ok == 0 and pay_ok["delivery_mode"] == "formal"
+    html_ok = (tmp_path / "out_ok" / "report.html").read_text(encoding="utf-8")
+    assert "<script>alert(1)</script>" not in html_ok
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_ok
+    assert "0.62" in html_ok and "0.02" in html_ok
+
+    # 2) OR/HR 以 1.0 为界：HR=0.62 (<1.0) 却宣称 positive -> CLAIM_CONTRADICTS_TABLE
+    spec_wrong_dir = json.loads(json.dumps(base_spec))
+    spec_wrong_dir["fact_bindings"][0]["claimed_direction"] = "positive"
+    rc_dir, pay_dir = _run_spec(spec_wrong_dir, "out_wrong_dir")
+    assert rc_dir == 20 and pay_dir["error_code"] == "CLAIM_CONTRADICTS_TABLE"
+
+    # 3) fdr_col 指定为 raw p_value -> 严禁回退 -> FACT_BINDING_FDR_MISSING
+    spec_raw_p = json.loads(json.dumps(base_spec))
+    spec_raw_p["fact_bindings"][0]["fdr_col"] = "p_value"
+    rc_p, pay_p = _run_spec(spec_raw_p, "out_raw_p")
+    assert rc_p == 20 and pay_p["error_code"] == "FACT_BINDING_FDR_MISSING"
+
+    # 4) 底表含 NaN -> FACT_BINDING_NON_FINITE
+    assets_nan = _make_unit_formal_assets(
+        tmp_path / "case_nan",
+        table_rows=[
+            {
+                "endpoint": "OS",
+                "model": "multivariate",
+                "hr": float("nan"),
+                "ci_lower": 0.4,
+                "ci_upper": 0.9,
+                "bh_fdr": 0.01,
+            },
+            {
+                "endpoint": "RFS",
+                "model": "multivariate",
+                "hr": 1.15,
+                "ci_lower": 0.78,
+                "ci_upper": 1.69,
+                "bh_fdr": 0.18,
+            },
+        ],
+    )
+    rc_nan, pay_nan = _run_spec(base_spec, "out_nan", meta_p=assets_nan["meta"], rt_p=assets_nan["redteam"])
+    assert rc_nan == 20 and pay_nan["error_code"] == "FACT_BINDING_NON_FINITE"
+
+    # 5) 图表保真度 5 禁令：热图未声明截断、多横轴量纲、图例漏色、Excel 源数据均返回 FIGURE_FIDELITY_VIOLATION
+    for tag, bad_audit in (
+        ("heatmap", {"heatmap_vmax": 2.0, "data_abs_max": 5.0, "explicit_clip_annotated": False}),
+        ("xunits", {"x_axis_units": ["HR", "Beta"]}),
+        ("legend", {"plotted_color_categories": ["High", "Low", "Mid"], "legend_color_categories": ["High", "Low"]}),
+        ("xlsx", {"source_data": "tables/plot.xlsx"}),
+        ("opposing", {"omitted_opposing_members": 2}),
+    ):
+        a_bad = _make_unit_formal_assets(tmp_path / f"case_{tag}", audit_overrides=bad_audit)
+        rc_b, pay_b = _run_spec(base_spec, f"out_{tag}", meta_p=a_bad["meta"], rt_p=a_bad["redteam"])
+        assert rc_b == 20 and pay_b["error_code"] == "FIGURE_FIDELITY_VIOLATION", f"{tag}: {pay_b}"
+
+    # 热图截断但显式标注 explicit_clip_annotated=True 应放行
+    a_clip_ok = _make_unit_formal_assets(
+        tmp_path / "case_clip_ok",
+        audit_overrides={"heatmap_vmax": 2.0, "data_abs_max": 5.0, "explicit_clip_annotated": True},
+    )
+    rc_clip_ok, _ = _run_spec(base_spec, "out_clip_ok", meta_p=a_clip_ok["meta"], rt_p=a_clip_ok["redteam"])
+    assert rc_clip_ok == 0
+
+    # 6) 事后修改 SVG -> FIGURE_HASH_MISMATCH
+    a_svg = _make_unit_formal_assets(tmp_path / "case_svg_tamper")
+    a_svg["svg"].write_text('<svg xmlns="http://www.w3.org/2000/svg"><!-- tampered --></svg>\n', encoding="utf-8")
+    rc_svg, pay_svg = _run_spec(base_spec, "out_svg_tamper", meta_p=a_svg["meta"], rt_p=a_svg["redteam"])
+    assert rc_svg == 20 and pay_svg["error_code"] == "FIGURE_HASH_MISMATCH"
+    assert not (tmp_path / "out_svg_tamper").exists()

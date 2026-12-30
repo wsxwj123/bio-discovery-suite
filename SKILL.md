@@ -68,7 +68,7 @@ description: 面向医学与生物医学科研人员的通用全领域生信发�
 | **第 2 步：选库防错** | 按具体疾病与受累靶器官匹配权威公开库，拦截病种错配、组织错配、物种错配与跨研究混拼 | [`references/database-map.md`](references/database-map.md) | `scripts/cohort.py` |
 | **第 3 步：纳排与锁定设计** | 按用途分级放行、核对原论文 6 要素、核实患者编号与去重、先锁定发现/验证分离、仅在确有歧义时生成中文 Excel 补表 | [`references/cohort-selection.md`](references/cohort-selection.md) | `scripts/cohort.py` |
 | **第 4 步：合规计算与防陷阱** | 执行跨患者一致的单细胞分析、逐亚群重数患者与小样本降级、跨平台覆盖率门禁及三类临床终点分治建模 | [`references/analysis-guide.md`](references/analysis-guide.md) | `scripts/singlecell.py`、`scripts/validation.py` |
-| **第 5 步：诚实判读与三件套交付** | 核对正文与底表数字一致、明示 Bulk 因果边界、执行诚实叫停判断、交付三件套并做好隐私脱敏 | [`references/interpretation.md`](references/interpretation.md) | `scripts/plotting.py` |
+| **第 5 步：候选报告 → 步骤 5A 独立审稿 → 正式签发** | 先生成候选报告（`draft` / `compat`）并完成底表核对与诚实叫停判断；再由独立只读审稿代理执行**步骤 5A 对抗审计（10 项红队清零清单）**；全部清零通过后才签发正式报告（`formal`）与离线复核底包 | [`references/interpretation.md`](references/interpretation.md) | `scripts/plotting.py` |
 
 ---
 
@@ -109,10 +109,10 @@ description: 面向医学与生物医学科研人员的通用全领域生信发�
 
 ---
 
-## 7. 最终交付三件套标准
+## 7. 最终交付三件套与正式签发门槛
 
-每项完整分析结束后，统一按以下三件套交付（详细模板与核查细则见 [`references/interpretation.md`](references/interpretation.md)）：
+每项完整分析结束后，统一按 **候选报告（draft）→ 步骤 5A 独立只读对抗审计（10 项红队清零清单）→ 签发正式报告（formal）** 三段推进（未通过独立审稿前仅能以兼容/草稿模式交付，并醒目标注“未经完整正式证据链核验”）；正式签发后统一按以下三件套交付（详细模板与 10 项清零细则见 [`references/interpretation.md`](references/interpretation.md)）：
 
-1. **一页纸中文研究摘要**：首页按书面化 5 栏呈现——**核心发现 / 证据可信度 / 解释边界与局限 / 湿实验投入评估 / 后续建议**，并明确标定四档结论之一：**已确认发现（`confirmed`） / 探索性线索（`exploratory`） / 证据不足·暂无法裁决（`inconclusive`） / 阴性止损（`negative_stop`）**（若处于证据不足或阴性止损档位，第 5 栏直接给出止损、补队列条件或转向建议，绝不硬凑实验清单）。
+1. **一页纸中文研究摘要**：首页按书面化 5 栏呈现——**核心发现 / 证据可信度 / 解释边界与局限 / 湿实验投入评估 / 后续建议**，正式模式下每条核心发现附带由脚本直接从底表生成的不可覆写统计事实卡，并明确标定四档结论之一：**已确认发现（`confirmed`） / 探索性线索（`exploratory`） / 证据不足·暂无法裁决（`inconclusive`） / 阴性止损（`negative_stop`）**（若处于证据不足或阴性止损档位，第 5 栏直接给出止损、补队列条件或转向建议，绝不硬凑实验清单）。
 2. **汇报与投稿图包**：每张核心图同时提供 **300 dpi 高清位图（PNG）+ 可编辑矢量图（SVG/PDF）+ 大白话读图说明**（写明图怎么看、能得出什么结论、不能过度推断什么）。
 3. **供生信老师复核的本地离线底包**：包含完整统计底表（CSV/TSV）、数据来源编号与获取版本、全部参数与随机种子、质控与患者去重损耗记录以及可复现的实际运行命令，仅保存于本地离线目录。
