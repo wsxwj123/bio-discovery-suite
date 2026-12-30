@@ -255,24 +255,25 @@ def _make_redteam_review(
     status: str = "PASS",
     p0_open_count: int = 0,
     checklist_override: dict[str, bool] | None = None,
+    reviewed_table_hashes: dict[str, str] | None = None,
 ) -> Path:
     checklist = (
         checklist_override
         if checklist_override is not None
         else {
-            "c01_raw_counts_checked": True,
-            "c02_explicit_groups_checked": True,
-            "c03_sorting_compartment_checked": True,
-            "c04_gene_mapping_checked": True,
-            "c05_patient_unit_hierarchy_checked": True,
-            "c06_regression_assumptions_checked": True,
-            "c07_fdr_claim_alignment_checked": True,
-            "c08_figure_fidelity_checked": True,
-            "c09_input_and_figure_hash_checked": True,
-            "c10_privacy_and_scope_checked": True,
+            "gene_alias_no_conflict": True,
+            "group_labels_explicit": True,
+            "collinearity_and_hc3_checked": True,
+            "treatment_interaction_and_scale": True,
+            "cox_ph_and_fdr_checked": True,
+            "logistic_convergence_and_separation": True,
+            "composition_and_shared_genes_checked": True,
+            "figure_fidelity_verified": True,
+            "independent_redraw_and_full_sha256": True,
+            "summary_table_and_sorting_verified": True,
         }
     )
-    payload = {
+    payload: dict[str, Any] = {
         "schema_version": schema_version,
         "reviewer_isolated": reviewer_isolated,
         "status": status,
@@ -280,8 +281,25 @@ def _make_redteam_review(
         "reviewed_runs": reviewed_runs,
         "checklist": checklist,
     }
+    if reviewed_table_hashes is not None:
+        payload["reviewed_table_hashes"] = reviewed_table_hashes
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
+
+
+def _bundle_table_hashes(bundle: dict[str, Path], run_id: str = "val_formal_01") -> dict[str, str]:
+    run_dir = bundle["meta_path"].parent
+    return {
+        f"{run_id}:tables/03_validation_results.csv": _sha256_file(
+            run_dir / "tables" / "03_validation_results.csv"
+        ),
+        f"{run_id}:tables/no_fdr_results.csv": _sha256_file(
+            run_dir / "tables" / "no_fdr_results.csv"
+        ),
+        f"{run_id}:tables/plot_source.csv": _sha256_file(
+            run_dir / "tables" / "plot_source.csv"
+        ),
+    }
 
 
 def _make_formal_run_bundle(
@@ -2329,7 +2347,11 @@ def test_13_plotting_formal_blocks_redteam_and_claim_table_contradictions(
 ) -> None:
     """§5.2(1–2)：formal 模式缺 redteam/未 PASS、底表 bh_fdr=0.133 与断言/自由文本矛盾、绑定不唯一或缺 FDR 均返回 20 且零脏文件。"""
     bundle = _make_formal_run_bundle(tmp_path / "run_formal_gate")
-    ok_redteam = _make_redteam_review(tmp_path / "redteam_pass.json", ["val_formal_01"])
+    ok_redteam = _make_redteam_review(
+        tmp_path / "redteam_pass.json",
+        ["val_formal_01"],
+        reviewed_table_hashes=_bundle_table_hashes(bundle),
+    )
     ok_spec = _make_valid_formal_spec(tmp_path / "spec_ok.json")
 
     def _assert_no_dirty_report(out_dir: Path) -> None:
@@ -2547,7 +2569,12 @@ def test_14_plotting_formal_blocks_figure_audit_and_tampered_hashes(
     tmp_path: Path,
 ) -> None:
     """§5.2(3)：缺 figure_audit、clipped_significant_points>0、篡改 >2.2 MB 输入尾部 1 字节、替换 PNG 均返回 20 且零脏文件。"""
-    ok_redteam = _make_redteam_review(tmp_path / "redteam_pass.json", ["val_formal_01"])
+    ref_bundle = _make_formal_run_bundle(tmp_path / "run_ref_for_hashes")
+    ok_redteam = _make_redteam_review(
+        tmp_path / "redteam_pass.json",
+        ["val_formal_01"],
+        reviewed_table_hashes=_bundle_table_hashes(ref_bundle),
+    )
     ok_spec = _make_valid_formal_spec(tmp_path / "spec_ok.json")
 
     def _run_formal(meta_path: Path, out_dir: Path) -> subprocess.CompletedProcess[str]:
@@ -2615,7 +2642,11 @@ def test_15_plotting_formal_end_to_end_pass_renders_locked_fact_cards(
 ) -> None:
     """§5.2（全通过路径）：全部门禁合规时 formal 模式返回 0，生成带底表锁定事实卡的 MD 与内嵌图 HTML。"""
     bundle = _make_formal_run_bundle(tmp_path / "run_formal_ok")
-    ok_redteam = _make_redteam_review(tmp_path / "redteam_pass.json", ["val_formal_01"])
+    ok_redteam = _make_redteam_review(
+        tmp_path / "redteam_pass.json",
+        ["val_formal_01"],
+        reviewed_table_hashes=_bundle_table_hashes(bundle),
+    )
     ok_spec = _make_valid_formal_spec(tmp_path / "spec_ok.json")
     expected_png_sha = _sha256_file(bundle["png_path"])
 
@@ -2667,7 +2698,7 @@ def test_15_plotting_formal_end_to_end_pass_renders_locked_fact_cards(
 
 
 def test_16_pyproject_version_upgraded_to_020() -> None:
-    """§1：核查 pyproject.toml 中 [project].version 已升级为 '0.2.0'。"""
+    """§1：核查 pyproject.toml 中 [project].version 已升级为 '0.3.0'。"""
     pyproject_path = REPO_ROOT / "pyproject.toml"
     assert pyproject_path.is_file(), "缺少 pyproject.toml"
     text = pyproject_path.read_text(encoding="utf-8")
@@ -2693,4 +2724,4 @@ def test_16_pyproject_version_upgraded_to_020() -> None:
                 if m:
                     version = m.group(1)
                     break
-    assert version == "0.2.0", f"pyproject.toml 中 project.version 应为 '0.2.0'，实际为 {version!r}"
+    assert version == "0.3.0", f"pyproject.toml 中 project.version 应为 '0.3.0'，实际为 {version!r}"

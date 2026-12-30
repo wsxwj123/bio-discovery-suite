@@ -51,6 +51,8 @@ if str(_SCRIPT_DIR) not in sys.path:
 from _stats_core import (  # noqa: E402
     approx_partial_spearman,
     bh_fdr,
+    compute_design_collinearity,
+    family_bh_fdr,
     fit_logistic_analytic,
     fit_ols_with_hc3,
     ols_prediction_band,
@@ -1465,6 +1467,11 @@ def _compute_patient_scores(
         if finite_vals.size > 0 and float(np.nanmin(finite_vals)) >= 0.0 and float(np.nanmax(finite_vals)) > 100.0:
             work_expr = np.log2(work_expr.clip(lower=0.0) + 1.0)
             log2_transformed = True
+            if warnings_list is not None:
+                warnings_list.append(
+                    "表达尺度自动推断提醒（scale_inferred_log2）：当前 `--expression-scale auto` 检测到表达矩阵最大值 > 100 且非负，"
+                    "已自动执行 log2(x+1) 变换；请核实上游平台真实表达尺度并在正式分析中显式声明 `--expression-scale linear` 或 `log2`。"
+                )
 
     if method == "ssgsea":
         try:
@@ -1599,6 +1606,144 @@ def _apply_separate_bh_fdr(
     return out
 
 
+def _load_family_pvalues(path: Path) -> list[float]:
+    """读取同检验族已有原始 P 值汇总（CSV/TSV/JSON），严格保留空值/NaN 失败项计入总分母。"""
+    if not path.is_file():
+        raise ValidationError(
+            exit_code=EXIT_DATA,
+            error_code="FAMILY_PVALUES_FILE_NOT_FOUND",
+            reason=f"找不到检验族 P 值汇总文件：{path}",
+            suggestion="请核对 `--family-pvalues-file` 路径是否正确后重试。",
+        )
+
+    def _to_p_or_nan(val: Any) -> float:
+        if val is None or (isinstance(val, float) and math.isnan(val)):
+            return float("nan")
+        s = _clean_str(val)
+        if not s:
+            return float("nan")
+        try:
+            v = float(s)
+        except ValueError:
+            return float("nan")
+        return float(np.clip(v, 0.0, 1.0)) if math.isfinite(v) else float("nan")
+
+    suffix = path.suffix.lower()
+    if suffix == ".json":
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            raise ValidationError(
+                exit_code=EXIT_DATA,
+                error_code="INVALID_FAMILY_PVALUES_FILE",
+                reason=f"无法解析 JSON 格式的检验族 P 值文件 `{path.name}`：{exc}",
+                suggestion="请提供合法 JSON 数组（如 `[0.01, null, 0.25]`）或含 `p_values`/`pvalues`/`tests` 键的对象。",
+            ) from exc
+        raw_list: Any = None
+        if isinstance(obj, list):
+            raw_list = obj
+        elif isinstance(obj, dict):
+            for key in ("p_values", "pvalues", "tests", "results", "items"):
+                if isinstance(obj.get(key), list):
+                    raw_list = obj[key]
+                    break
+        if not isinstance(raw_list, list):
+            raise ValidationError(
+                exit_code=EXIT_DATA,
+                error_code="INVALID_FAMILY_PVALUES_FILE",
+                reason=f"JSON 检验族文件 `{path.name}` 缺少可解析的 P 值列表。",
+                suggestion="请将 JSON 设为 P 值数组，或提供 `{\"p_values\": [...]}` 结构。",
+            )
+        out_p: list[float] = []
+        for item in raw_list:
+            if isinstance(item, dict):
+                pval_entry = None
+                for k in ("p_value", "pvalue", "raw_p", "p", "hc3_p_value"):
+                    if k in item:
+                        pval_entry = item[k]
+                        break
+                out_p.append(_to_p_or_nan(pval_entry))
+            else:
+                out_p.append(_to_p_or_nan(item))
+        return out_p
+
+    sep = "\t" if suffix in {".tsv", ".tab"} else ","
+    try:
+        fam_df = pd.read_csv(
+            path, sep=sep, dtype=str, keep_default_na=False, encoding="utf-8-sig"
+        )
+    except Exception as exc:
+        raise ValidationError(
+            exit_code=EXIT_DATA,
+            error_code="INVALID_FAMILY_PVALUES_FILE",
+            reason=f"无法读取检验族 P 值表 `{path.name}`：{exc}",
+            suggestion="请提供标准 UTF-8 编码的 CSV/TSV 或 JSON 文件。",
+        ) from exc
+    if fam_df.empty:
+        return []
+    p_col = _detect_col(fam_df, None, ("p_value", "pvalue", "raw_p", "p", "hc3_p_value"))
+    if p_col is None:
+        if fam_df.shape[1] == 1:
+            p_col = str(fam_df.columns[0])
+        else:
+            raise ValidationError(
+                exit_code=EXIT_DATA,
+                error_code="INVALID_FAMILY_PVALUES_FILE",
+                reason=f"检验族 P 值表 `{path.name}` 缺少可识别的 P 值列（当前列：{', '.join(map(str, fam_df.columns))}）。",
+                suggestion="请在表中提供名为 `p_value` / `pvalue` / `raw_p` / `p` 的列后重试。",
+            )
+    return [_to_p_or_nan(v) for v in fam_df[p_col].tolist()]
+
+
+def _apply_family_bh_fdr(
+    res_df: pd.DataFrame,
+    *,
+    family_size: int,
+    external_pvalues: list[float] | None,
+) -> pd.DataFrame:
+    """按候选检验族规模或同族已有 P 值列表（含失败项分母）为每行计算 family_n_tests 与 family_bh_fdr。"""
+    out = res_df.copy()
+    fam_ns: list[int] = []
+    fam_qs: list[float] = []
+    for _, row in out.iterrows():
+        raw_p = pd.to_numeric(row.get("p_value", np.nan), errors="coerce")
+        p_val = float(raw_p) if pd.notna(raw_p) else float("nan")
+        if external_pvalues is not None:
+            m_n, q_v = family_bh_fdr(
+                p_val,
+                family_size=family_size,
+                family_pvalues=[p_val, *external_pvalues],
+                includes_current=True,
+            )
+        else:
+            m_n, q_v = family_bh_fdr(p_val, family_size=family_size, family_pvalues=None)
+        fam_ns.append(int(m_n))
+        fam_qs.append(float(q_v) if math.isfinite(q_v) else np.nan)
+    out["family_n_tests"] = fam_ns
+    out["family_bh_fdr"] = fam_qs
+    return out
+
+
+def _warn_collinearity_if_needed(
+    *,
+    design_cond_number: float,
+    vif: float,
+    model_label: str,
+    warnings_list: list[str],
+) -> None:
+    """高 VIF (>5.0) 或病态条件数 (>30.0 / Inf) 仅写入中文告警，严禁自动删变量。"""
+    vif_high = (not math.isfinite(vif)) or vif > 5.0
+    cond_high = (not math.isfinite(design_cond_number)) or design_cond_number > 30.0
+    if vif_high or cond_high:
+        vif_str = "Inf" if not math.isfinite(vif) else f"{vif:.2f}"
+        cond_str = "Inf" if not math.isfinite(design_cond_number) else f"{design_cond_number:.2f}"
+        warnings_list.append(
+            f"多变量共线性告警（VIF/条件数）：{model_label} 标准化预测矩阵条件数 design_cond_number={cond_str}、"
+            f"主特征 VIF={vif_str}（阈值 VIF > 5.0 或条件数 > 30.0）；按统计规范仅告警、严禁自动删除协变量，"
+            "请结合临床背景核查主特征与协变量的共线性并谨慎解读校正后效应量。"
+        )
+
+
 def _fit_cox_with_audit(
     df: pd.DataFrame,
     *,
@@ -1669,9 +1814,10 @@ def _fit_cox_with_audit(
             f"Cox 惩罚回退降级提醒：{model_label} 无惩罚拟合触发数值异常（{fallback_trigger_reason or '共线性/奇异矩阵'}），"
             f"已回退 L2 惩罚拟合（penalizer={penalizer_used}，cox_converged={cox_converged}），请谨慎解读效应量与置信区间。"
         )
-    elif not cox_converged:
+    if not cox_converged:
         warnings_list.append(
-            f"Cox 收敛告警：{model_label} 拟合期间出现收敛提示，请复核事件数、共线性与随访分布。"
+            f"Cox 收敛告警：{model_label} 拟合未稳定收敛（cox_converged=False，penalizer={penalizer_used}），"
+            "请复核事件数、共线性与随访分布，严禁直接作为确证结论。"
         )
     return cph, penalizer_used, cox_converged
 
@@ -1706,15 +1852,6 @@ def _compute_cox_ph_diagnostics(
     ]
     feat_viol = bool(math.isfinite(feat_p) and feat_p < 0.05)
     cov_viol = bool(any(p < 0.05 for p in cov_ps))
-    if feat_viol and cov_viol:
-        ph_status = "violated_both"
-    elif feat_viol:
-        ph_status = "violated_feat"
-    elif cov_viol:
-        ph_status = "violated_cov"
-    else:
-        ph_status = "ok"
-    ph_violated = bool(feat_viol or cov_viol)
 
     # 真实 Grambsch-Therneau 联合得分全局 PH 检验：T_global = u^T (d * V)^(-1) u / sum((g - g_bar)^2) ~ chi2(df)
     ph_global_p = float("nan")
@@ -1747,6 +1884,19 @@ def _compute_cox_ph_diagnostics(
                 f"全局比例风险检验异常提醒：{model_label} 联合得分全局 PH 计算失败（{ph_global_error}），"
                 "ph_global_p 已置 NaN，请结合逐项 PH 检验与 Schoenfeld 残差图复核。"
             )
+
+    global_viol = bool(math.isfinite(ph_global_p) and ph_global_p < 0.05)
+    if feat_viol and cov_viol:
+        ph_status = "violated_both"
+    elif feat_viol:
+        ph_status = "violated_feat"
+    elif cov_viol:
+        ph_status = "violated_cov"
+    elif global_viol:
+        ph_status = "violated_global"
+    else:
+        ph_status = "ok"
+    ph_violated = bool(feat_viol or cov_viol or global_viol)
 
     return {
         "ph_pvalue": round(ph_min_term_p, 4) if math.isfinite(ph_min_term_p) else np.nan,
@@ -1838,6 +1988,9 @@ def _run_time_to_event(
             "请谨慎解读恒定 HR 假设或改用分层/时变模型复核。"
         )
 
+    uni_cond, uni_vif = compute_design_collinearity(
+        uni_df[["signature_score"]].to_numpy(dtype=np.float64), feature_idx=0
+    )
     rows: list[dict[str, Any]] = [
         {
             "endpoint": endpoint_name,
@@ -1859,6 +2012,8 @@ def _run_time_to_event(
             "penalizer_used": pen_uni,
             "cox_converged": conv_uni,
             "concordance_index": round(float(cph_uni.concordance_index_), 4),
+            "design_cond_number": float(uni_cond),
+            "vif": float(uni_vif),
             "covariates_adjusted": "",
         }
     ]
@@ -1906,6 +2061,15 @@ def _run_time_to_event(
                     f"（ph_min_term_p={ph_mv['ph_min_term_p']:.4g}，ph_global_p={ph_mv['ph_global_p']:.4g}），"
                     "请谨慎解读恒定 HR 假设或改用分层/时变模型复核。"
                 )
+            mv_cond, mv_vif = compute_design_collinearity(
+                mv_data[["signature_score", *cov_cols]].to_numpy(dtype=np.float64), feature_idx=0
+            )
+            _warn_collinearity_if_needed(
+                design_cond_number=mv_cond,
+                vif=mv_vif,
+                model_label="多因素 Cox 回归",
+                warnings_list=warnings_list,
+            )
             rows.append(
                 {
                     "endpoint": endpoint_name,
@@ -1927,6 +2091,8 @@ def _run_time_to_event(
                     "penalizer_used": pen_mv,
                     "cox_converged": conv_mv,
                     "concordance_index": round(float(cph_mv.concordance_index_), 4),
+                    "design_cond_number": float(mv_cond),
+                    "vif": float(mv_vif),
                     "covariates_adjusted": ",".join(cov_cols),
                 }
             )
@@ -2009,6 +2175,10 @@ def _fit_logistic_robust(
         "converged": bool(fit["converged"]),
         "grad_inf_norm": float(fit["grad_inf_norm"]),
         "hessian_cond": float(fit["hessian_cond"]),
+        "design_rank": int(fit["design_rank"]),
+        "design_full_rank": bool(fit["design_full_rank"]),
+        "design_cond_number": float(fit["design_cond_number"]),
+        "vif": float(fit["vif"]),
         "separation_detected": bool(fit["separation_detected"]),
         "used_l2_fallback": bool(fit["used_l2_fallback"]),
         "penalizer_used": float(fit["penalizer_used"]),
@@ -2090,10 +2260,16 @@ def _run_binary(
             "p_value": fit_u["p_value"],
             "bh_fdr": np.nan,
             "roc_auc": round(auc_u, 4) if math.isfinite(auc_u) else np.nan,
+            "apparent_roc_auc": round(auc_u, 4) if math.isfinite(auc_u) else np.nan,
+            "auc_evaluation_scope": "apparent_in_sample",
             "raw_score_auc": round(raw_auc_u, 4) if math.isfinite(raw_auc_u) else np.nan,
             "converged": fit_u["converged"],
             "grad_inf_norm": fit_u["grad_inf_norm"],
             "hessian_cond": fit_u["hessian_cond"],
+            "design_rank": fit_u["design_rank"],
+            "design_full_rank": fit_u["design_full_rank"],
+            "design_cond_number": fit_u["design_cond_number"],
+            "vif": fit_u["vif"],
             "separation_detected": fit_u["separation_detected"],
             "used_l2_fallback": fit_u["used_l2_fallback"],
             "penalizer_used": fit_u["penalizer_used"],
@@ -2129,6 +2305,12 @@ def _run_binary(
                     f"（separation_detected={fit_m['separation_detected']}），已自动改用标准化 L2 惩罚极大似然估计"
                     f"（penalizer={fit_m['penalizer_used']}，不惩罚截距）。"
                 )
+            _warn_collinearity_if_needed(
+                design_cond_number=fit_m["design_cond_number"],
+                vif=fit_m["vif"],
+                model_label="多因素逻辑回归",
+                warnings_list=warnings_list,
+            )
             auc_m, _, _, _ = roc_auc_and_curve(y_mv, fit_m["pred_probs"])
             raw_auc_m, _, _, _ = roc_auc_and_curve(y_mv, mv_data["signature_score"].values)
             rows.append(
@@ -2149,10 +2331,16 @@ def _run_binary(
                     "p_value": fit_m["p_value"],
                     "bh_fdr": np.nan,
                     "roc_auc": round(auc_m, 4) if math.isfinite(auc_m) else np.nan,
+                    "apparent_roc_auc": round(auc_m, 4) if math.isfinite(auc_m) else np.nan,
+                    "auc_evaluation_scope": "apparent_in_sample",
                     "raw_score_auc": round(raw_auc_m, 4) if math.isfinite(raw_auc_m) else np.nan,
                     "converged": fit_m["converged"],
                     "grad_inf_norm": fit_m["grad_inf_norm"],
                     "hessian_cond": fit_m["hessian_cond"],
+                    "design_rank": fit_m["design_rank"],
+                    "design_full_rank": fit_m["design_full_rank"],
+                    "design_cond_number": fit_m["design_cond_number"],
+                    "vif": fit_m["vif"],
                     "separation_detected": fit_m["separation_detected"],
                     "used_l2_fallback": fit_m["used_l2_fallback"],
                     "penalizer_used": fit_m["penalizer_used"],
@@ -2244,6 +2432,8 @@ def _run_continuous(
             "hc3_bh_fdr": np.nan,
             "design_rank": int(ols_u["design_rank"]),
             "design_full_rank": bool(ols_u["design_full_rank"]),
+            "design_cond_number": float(ols_u["design_cond_number"]),
+            "vif": float(ols_u["vif"]),
             "max_leverage": round(float(ols_u["max_leverage"]), 6) if math.isfinite(ols_u["max_leverage"]) else np.nan,
             "hc3_valid": bool(ols_u["hc3_valid"]),
             "partial_spearman_rho": np.nan,
@@ -2295,6 +2485,12 @@ def _run_continuous(
                     f"多因素连续回归高杠杆失效提醒：完整病例最大杠杆 max_leverage={ols_m['max_leverage']:.6f} >= 1-1e-8"
                     "（常见于单例哑变量导致 h_i=1 使 HC3 分母为零），已将 hc3_valid 置为 False 且将 HC3 统计量置为 NaN。"
                 )
+            _warn_collinearity_if_needed(
+                design_cond_number=float(ols_m["design_cond_number"]),
+                vif=float(ols_m["vif"]),
+                model_label="多因素连续回归",
+                warnings_list=warnings_list,
+            )
 
             # 按编码列到原始列名的精确映射提取活跃协变量，严禁前缀猜测以防同名/前缀碰撞导致样本集不同源
             active_raw_cov_cols = list(
@@ -2332,6 +2528,8 @@ def _run_continuous(
                     "hc3_bh_fdr": np.nan,
                     "design_rank": int(ols_m["design_rank"]),
                     "design_full_rank": bool(ols_m["design_full_rank"]),
+                    "design_cond_number": float(ols_m["design_cond_number"]),
+                    "vif": float(ols_m["vif"]),
                     "max_leverage": round(float(ols_m["max_leverage"]), 6) if math.isfinite(ols_m["max_leverage"]) else np.nan,
                     "hc3_valid": bool(ols_m["hc3_valid"]),
                     "partial_spearman_rho": _r4(ps_res["rho"]),
@@ -2603,12 +2801,195 @@ def _plot_continuous_scatter(
     }
 
 
+def _compute_member_gene_directions(
+    pt_expr: pd.DataFrame,
+    pt_meta: pd.DataFrame,
+    matched_genes: list[str],
+    *,
+    patient_col: str,
+    endpoint_type: str,
+    time_col: str | None,
+    event_col: str | None,
+    value_col: str | None,
+    primary_result: dict[str, Any],
+    log2_transformed: bool,
+) -> tuple[pd.DataFrame, int]:
+    """针对全部匹配特征成员基因计算与主临床终点的单基因方向、效应量与反向成员审计计数。"""
+    # 确定主通路方向符号
+    pathway_sign = 0.0
+    if endpoint_type == "continuous":
+        eff_main = primary_result.get("beta", np.nan)
+        if not (isinstance(eff_main, (int, float)) and math.isfinite(float(eff_main))):
+            eff_main = primary_result.get("spearman_rho", np.nan)
+        if isinstance(eff_main, (int, float)) and math.isfinite(float(eff_main)) and float(eff_main) != 0.0:
+            pathway_sign = 1.0 if float(eff_main) > 0.0 else -1.0
+    elif endpoint_type == "binary":
+        eff_main = primary_result.get("log_or", np.nan)
+        if isinstance(eff_main, (int, float)) and math.isfinite(float(eff_main)) and float(eff_main) != 0.0:
+            pathway_sign = 1.0 if float(eff_main) > 0.0 else -1.0
+    else:
+        hr_main = primary_result.get("hr", np.nan)
+        if isinstance(hr_main, (int, float)) and math.isfinite(float(hr_main)) and float(hr_main) > 0.0:
+            log_hr = math.log(float(hr_main))
+            if abs(log_hr) > 1e-12:
+                pathway_sign = 1.0 if log_hr > 0.0 else -1.0
+
+    # 与评分保持一致的表达尺度
+    sub_expr = pt_expr.loc[matched_genes].astype(np.float64).copy()
+    if log2_transformed:
+        sub_expr = np.log2(sub_expr.clip(lower=0.0) + 1.0)
+
+    work = pt_meta.copy()
+    pids_col = work[patient_col].astype(str)
+    if endpoint_type == "continuous":
+        v_col = _detect_col(work, value_col, (value_col,)) if value_col else None
+        if v_col is None:
+            raise ValidationError(
+                exit_code=EXIT_DATA,
+                error_code="MISSING_OUTCOME_COLUMN",
+                reason=f"计算成员基因方向时找不到连续结局列 `{value_col}`。",
+                suggestion="请检查 `--value-col` 是否存在于临床元数据表中。",
+            )
+        work["_outcome_y"] = pd.to_numeric(work[v_col], errors="coerce")
+        valid_outcome = work["_outcome_y"].notna()
+    elif endpoint_type == "binary":
+        e_col = _detect_col(work, event_col, (event_col,)) if event_col else None
+        if e_col is None:
+            raise ValidationError(
+                exit_code=EXIT_DATA,
+                error_code="MISSING_OUTCOME_COLUMN",
+                reason=f"计算成员基因方向时找不到二分类结局列 `{event_col}`。",
+                suggestion="请检查 `--event-col` 是否存在于临床元数据表中。",
+            )
+        work["_outcome_y"] = _parse_binary_series(work[e_col], e_col, allow_missing=True)
+        valid_outcome = work["_outcome_y"].notna()
+    else:
+        t_col = _detect_col(work, time_col, (time_col,)) if time_col else None
+        e_col = _detect_col(work, event_col, (event_col,)) if event_col else None
+        if t_col is None or e_col is None:
+            raise ValidationError(
+                exit_code=EXIT_DATA,
+                error_code="MISSING_OUTCOME_COLUMN",
+                reason=f"计算成员基因方向时找不到生存结局列（time=`{time_col}`，event=`{event_col}`）。",
+                suggestion="请检查 `--time-col` 与 `--event-col` 是否存在于临床元数据表中。",
+            )
+        work["_outcome_t"] = pd.to_numeric(work[t_col], errors="coerce")
+        work["_outcome_e"] = _parse_binary_series(work[e_col], e_col, allow_missing=True)
+        valid_outcome = work["_outcome_t"].notna() & (work["_outcome_t"] > 0) & work["_outcome_e"].notna()
+
+    work = work.loc[valid_outcome].copy()
+    aligned_pids = pids_col.loc[work.index].tolist()
+    n_total = len(aligned_pids)
+    CoxPHFitter = _import_lifelines()[0] if endpoint_type == "time_to_event" else None
+
+    rows: list[dict[str, Any]] = []
+    for gene in matched_genes:
+        g_series = sub_expr.loc[gene].reindex(aligned_pids)
+        g_vals = g_series.to_numpy(dtype=np.float64)
+        finite_mask = np.isfinite(g_vals)
+        missing_rate = float(1.0 - np.mean(finite_mask)) if n_total > 0 else 1.0
+        n_obs = int(np.sum(finite_mask))
+        eff = float("nan")
+        pval = float("nan")
+        metric_name = (
+            "beta" if endpoint_type == "continuous" else ("log_or" if endpoint_type == "binary" else "log_hr")
+        )
+
+        if n_obs >= 5 and float(np.nanstd(g_vals[finite_mask])) > 1e-12:
+            g_c = g_vals[finite_mask]
+            if endpoint_type == "continuous":
+                y_c = work["_outcome_y"].to_numpy(dtype=np.float64)[finite_mask]
+                X_g = np.column_stack([np.ones(n_obs, dtype=np.float64), g_c])
+                fit_g = fit_ols_with_hc3(y_c, X_g, feature_idx=1)
+                eff = float(fit_g["beta"])
+                pval = float(fit_g["p_value"])
+            elif endpoint_type == "binary":
+                y_c = work["_outcome_y"].to_numpy(dtype=np.float64)[finite_mask]
+                n_pos_g = int(np.sum(y_c > 0.5))
+                n_neg_g = n_obs - n_pos_g
+                if n_pos_g >= 2 and n_neg_g >= 2:
+                    fit_g = fit_logistic_analytic(
+                        y_c,
+                        pd.DataFrame({"signature_score": g_c}),
+                        score_col="signature_score",
+                    )
+                    eff = float(fit_g["beta"])
+                    pval = float(fit_g["p_value"])
+            else:
+                t_c = work["_outcome_t"].to_numpy(dtype=np.float64)[finite_mask]
+                e_c = work["_outcome_e"].to_numpy(dtype=np.float64)[finite_mask]
+                if int(np.sum(e_c > 0.5)) >= 3 and CoxPHFitter is not None:
+                    df_g = pd.DataFrame({"_t": t_c, "_e": e_c, "_g": g_c})
+                    for pen in (0.0, 0.05):
+                        try:
+                            cph_g = CoxPHFitter(penalizer=pen) if pen > 0.0 else CoxPHFitter()
+                            with warnings.catch_warnings():
+                                warnings.simplefilter("ignore")
+                                cph_g.fit(df_g, duration_col="_t", event_col="_e")
+                            eff = float(cph_g.params_.loc["_g"])
+                            pval = float(cph_g.summary.loc["_g", "p"])
+                            if math.isfinite(eff) and math.isfinite(pval):
+                                break
+                        except Exception:
+                            continue
+
+        if math.isfinite(eff) and abs(eff) > 1e-12:
+            direction = "positive" if eff > 0.0 else "negative"
+        else:
+            direction = "neutral"
+        opposes = bool(
+            pathway_sign != 0.0 and math.isfinite(eff) and (eff * pathway_sign < -1e-12)
+        )
+        rows.append(
+            {
+                "gene": str(gene),
+                "effect_metric": metric_name,
+                "effect": round(eff, 6) if math.isfinite(eff) else np.nan,
+                "direction": direction,
+                "p_value": pval if math.isfinite(pval) else np.nan,
+                "opposes_pathway_direction": opposes,
+                "missing_rate": round(missing_rate, 6),
+                "n_patients": n_obs,
+            }
+        )
+
+    mem_df = pd.DataFrame(
+        rows,
+        columns=[
+            "gene",
+            "effect_metric",
+            "effect",
+            "direction",
+            "p_value",
+            "opposes_pathway_direction",
+            "missing_rate",
+            "n_patients",
+        ],
+    )
+    if mem_df.empty:
+        return mem_df, 0
+    n_sig_opposing = int(
+        (
+            mem_df["opposes_pathway_direction"].astype(bool)
+            & (pd.to_numeric(mem_df["p_value"], errors="coerce").fillna(1.0) < 0.05)
+        ).sum()
+    )
+    return mem_df, n_sig_opposing
+
+
 # ---------------------------------------------------------------------------
 # run 子命令主流程
 # ---------------------------------------------------------------------------
 
 
 def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
+    if int(args.candidate_family_size) < 1:
+        raise ValidationError(
+            exit_code=EXIT_ARG,
+            error_code="INVALID_FAMILY_SIZE",
+            reason=f"`--candidate-family-size` 必须为正整数（>= 1），当前值为 {args.candidate_family_size}。",
+            suggestion="请传入 >= 1 的整数（如 `--candidate-family-size 20`）后重试。",
+        )
     # 前置参数一致性检查
     if args.endpoint_type == "time_to_event" and (not args.time_col or not args.event_col):
         raise ValidationError(
@@ -2640,6 +3021,7 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
     meta_path = Path(args.metadata)
     sig_path = Path(args.signature)
     gene_map_path = Path(args.gene_map) if args.gene_map else None
+    family_pvalues_path = Path(args.family_pvalues_file) if args.family_pvalues_file else None
     out_dir = Path(args.output_dir)
     tables_dir = out_dir / "tables"
     figures_dir = out_dir / "figures"
@@ -2653,6 +3035,11 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
     _assert_safe_input_path(sig_path, "特征基因（--signature）")
     if gene_map_path is not None:
         _assert_safe_input_path(gene_map_path, "跨平台基因映射表（--gene-map）")
+    if family_pvalues_path is not None:
+        _assert_safe_input_path(family_pvalues_path, "检验族 P 值汇总文件（--family-pvalues-file）")
+    external_family_pvalues = (
+        _load_family_pvalues(family_pvalues_path) if family_pvalues_path is not None else None
+    )
 
     # 1. 读取元数据（强制 ID 与分期/部位列按字符串读入，严禁吞掉前导零）、特征基因与表达矩阵
     meta_df = _read_metadata(
@@ -2677,9 +3064,20 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
             reason="临床元数据中未能自动识别样本编号列。",
             suggestion="请通过 `--sample-col` 显式指定样本编号列名后重试。",
         )
-    patient_col = _detect_col(meta_df, args.patient_col, ("patient_id", "case_id", "submitter_id", "patient")) or sample_col
+    detected_patient_col = _detect_col(
+        meta_df, args.patient_col, ("patient_id", "case_id", "submitter_id", "patient")
+    )
+    patient_col = detected_patient_col or sample_col
+    patient_identity_unverified = bool(
+        (detected_patient_col is None) and (not bool(args.assume_one_sample_per_patient))
+    )
 
     warnings_list: list[str] = []
+    if patient_identity_unverified:
+        warnings_list.append(
+            f"患者身份未核实告警：临床元数据未检测到独立患者编号列（当前暂借样本列 `{sample_col}` 替代），"
+            "且未显式传入 `--assume-one-sample-per-patient` 声明一患一样本；结果仅限探索参考，请核实是否存在同患者多样本重复。"
+        )
     sig_genes = _load_signature_genes(sig_path)
     raw_mat, mat_info = _load_bulk_matrix(matrix_path, meta_df, sample_col, norm_col=args.norm_col)
     norm_mat, map_info, gene_map_audit_df, gene_provenance, blocked_by_target = (
@@ -2770,6 +3168,45 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         )
     attrition.update(outcome_attrition)
 
+    # 5.5 统一计算主检验族 BH-FDR、区分单/多因素结果并产出全成员基因方向披露表
+    res_df = _apply_family_bh_fdr(
+        res_df,
+        family_size=int(args.candidate_family_size),
+        external_pvalues=external_family_pvalues,
+    )
+    uni_rows = res_df.loc[res_df["model"].astype(str).str.startswith("univariate_")]
+    mv_rows = res_df.loc[res_df["model"].astype(str).str.startswith("multivariate_")]
+    univariate_result: dict[str, Any] | None = (
+        uni_rows.iloc[0].to_dict() if not uni_rows.empty else None
+    )
+    multivariate_result: dict[str, Any] | None = (
+        mv_rows.iloc[0].to_dict() if not mv_rows.empty else None
+    )
+    if multivariate_result is not None:
+        primary_result = dict(multivariate_result)
+        primary_result["is_multivariate_adjusted"] = True
+    else:
+        primary_result = dict(univariate_result if univariate_result is not None else res_df.iloc[0].to_dict())
+        primary_result["is_multivariate_adjusted"] = False
+
+    member_dir_df, n_sig_opposing = _compute_member_gene_directions(
+        pt_expr,
+        pt_meta,
+        matched_genes,
+        patient_col=patient_col,
+        endpoint_type=args.endpoint_type,
+        time_col=args.time_col,
+        event_col=args.event_col,
+        value_col=args.value_col,
+        primary_result=primary_result,
+        log2_transformed=log2_transformed,
+    )
+    if n_sig_opposing > 0:
+        warnings_list.append(
+            f"反向成员基因披露提醒：检测到 {n_sig_opposing} 个特征成员基因与通路主方向显著相反（p < 0.05），"
+            "完整逐基因方向与效应量已写入 `tables/member_gene_directions.csv`，请勿将其隐瞒并审慎解读通路整体方向。"
+        )
+
     # 6. 写出标准底表
     score_cols_out = [patient_col, "signature_score", "score_group"]
     if args.endpoint_type == "binary" and "pred_prob" in pt_meta.columns:
@@ -2792,12 +3229,23 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
     _write_csv(tables_dir / "gene_matching_summary.csv", match_df)
     _write_csv(tables_dir / "gene_mapping_audit.csv", gene_map_audit_df)
     _write_csv(tables_dir / "validation_results.csv", res_df)
+    member_dir_path = tables_dir / "member_gene_directions.csv"
+    _write_csv(member_dir_path, member_dir_df)
+    member_table_written = member_dir_path.is_file()
+    if isinstance(fig_info.get("audit"), dict):
+        fig_info["audit"]["n_significant_opposing_members"] = int(n_sig_opposing)
+        fig_info["audit"]["omitted_opposing_members"] = (
+            0 if member_table_written else int(n_sig_opposing)
+        )
+        if member_table_written:
+            fig_info["audit"]["member_directions_table"] = "tables/member_gene_directions.csv"
 
     all_tables = [
         "tables/patient_scores.csv",
         "tables/gene_matching_summary.csv",
         "tables/gene_mapping_audit.csv",
         "tables/validation_results.csv",
+        "tables/member_gene_directions.csv",
     ]
     all_figures = [fig_info]
 
@@ -2818,10 +3266,14 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
     ]
     if gene_map_path is not None:
         input_hashes.append(_file_hash_entry("gene_map", gene_map_path))
+    if family_pvalues_path is not None:
+        input_hashes.append(_file_hash_entry("family_pvalues", family_pvalues_path))
 
     expression_scale_status = (
         "scale_unknown" if args.expression_scale == "unknown" else args.expression_scale
     )
+    scale_inferred_log2 = bool(args.expression_scale == "auto" and log2_transformed)
+    single_test_unadjusted = bool(int(primary_result.get("family_n_tests", 1)) == 1)
 
     params_dict = {
         "endpoint_type": args.endpoint_type,
@@ -2834,7 +3286,11 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         "unit_col": args.unit_col,
         "expression_scale": args.expression_scale,
         "expression_scale_status": expression_scale_status,
+        "scale_inferred_log2": scale_inferred_log2,
         "exclude_baseline_event_col": args.exclude_baseline_event_col,
+        "assume_one_sample_per_patient": bool(args.assume_one_sample_per_patient),
+        "candidate_family_size": int(args.candidate_family_size),
+        "family_pvalues_file": str(family_pvalues_path) if family_pvalues_path is not None else None,
         "min_coverage": float(args.min_coverage),
         "min_matched_genes": int(args.min_matched_genes),
         "log2_transformed": log2_transformed,
@@ -2862,8 +3318,7 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
     }
     _write_json(out_dir / "run_meta.json", run_meta)
 
-    primary_result = res_df.iloc[0].to_dict()
-    agent_summary = {
+    agent_summary: dict[str, Any] = {
         "ok": True,
         "schema_version": "1.0",
         "tool": "validation.py",
@@ -2871,13 +3326,23 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         "endpoint_name": args.endpoint_name,
         "expression_scale": args.expression_scale,
         "expression_scale_status": expression_scale_status,
+        "scale_inferred_log2": scale_inferred_log2,
+        "patient_identity_unverified": patient_identity_unverified,
+        "single_test_unadjusted_across_family": single_test_unadjusted,
         "gene_coverage": cov_info,
         "warnings": warnings_list,
         "attrition": attrition,
         "score_method": args.score_method,
         "primary_result": primary_result,
+        "univariate_result": univariate_result,
+        "multivariate_result": multivariate_result,
         "all_models": res_df.to_dict(orient="records"),
         "multivariate_status": mv_status,
+        "member_gene_directions_summary": {
+            "n_members_evaluated": int(len(member_dir_df)),
+            "n_opposing_direction": int(member_dir_df["opposes_pathway_direction"].sum()) if not member_dir_df.empty else 0,
+            "n_significant_opposing_p005": int(n_sig_opposing),
+        },
         "interpretation_caveat": INTERPRETATION_CAVEAT,
         "outputs": {
             "run_meta": str(out_dir / "run_meta.json"),
@@ -2885,6 +3350,8 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
             "figures": [fig_info["png"]],
         },
     }
+    if args.endpoint_type == "binary":
+        agent_summary["auc_evaluation_scope"] = "apparent_in_sample"
     _write_json(out_dir / "validation_agent_summary.json", agent_summary)
 
     plain = (
@@ -2943,6 +3410,22 @@ def build_parser() -> FriendlyArgumentParser:
     p_run.add_argument("--score-method", default="zscore", choices=["zscore", "ssgsea"], help="患者级连续评分方法（默认 zscore）")
     p_run.add_argument("--split-rule", default="median", choices=["median", "tertile"], help="KM 预设分位分组规则（默认 median）")
     p_run.add_argument("--covariates", default=None, help="多因素校正协变量（逗号分隔，遵循 EPV >= 10 门禁）")
+    p_run.add_argument(
+        "--candidate-family-size",
+        type=int,
+        default=1,
+        help="预定义主检验族候选检验总数（默认 1；用于统一计算 family_bh_fdr）",
+    )
+    p_run.add_argument(
+        "--family-pvalues-file",
+        default=None,
+        help="同检验族已有原始 P 值汇总文件路径（CSV/TSV/JSON，失败/空项保留在分母中）",
+    )
+    p_run.add_argument(
+        "--assume-one-sample-per-patient",
+        action="store_true",
+        help="当元数据缺失患者列时，显式声明每条样本对应唯一独立患者（不传则标 patient_identity_unverified=True 并告警）",
+    )
     p_run.add_argument("--min-coverage", type=float, default=0.3, help="最低基因匹配覆盖率门槛（默认 0.3）")
     p_run.add_argument("--min-matched-genes", type=int, default=5, help="最少匹配特征基因数门槛（默认 5）")
     p_run.add_argument("--seed", type=int, default=42, help="随机种子（默认 42）")

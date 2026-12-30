@@ -331,7 +331,8 @@ def compute_content_sha256(path: Path) -> str:
 
 
 def normalize_path(raw_path: str, base_dir: Path | None = None) -> Path:
-    p = Path(str(raw_path).strip())
+    raw_norm = str(raw_path).strip().replace("\\", "/")
+    p = Path(raw_norm)
     if not p.is_absolute() and base_dir is not None:
         p = base_dir / p
     return Path(os.path.normpath(os.path.abspath(str(p))))
@@ -551,32 +552,68 @@ def _read_10x_dir_sparse(dir_path: Path, matrix_id: str) -> ad.AnnData:
     x_csr = sparse.csr_matrix(mat.T, dtype=np.float32)
 
     feat_lines = _read_lines_maybe_gz(feat_file)
-    gene_names: list[str] = []
+    raw_feat_ids: list[str] = []
+    raw_gene_names: list[str] = []
+    raw_feat_types: list[str] = []
     for line in feat_lines:
         parts = line.split("\t")
-        gene_names.append(parts[1] if len(parts) >= 2 and parts[1].strip() else parts[0])
-    gene_names = _make_unique_names(gene_names)
+        fid = parts[0].strip() if len(parts) >= 1 else ""
+        gname = parts[1].strip() if len(parts) >= 2 and parts[1].strip() else fid
+        ftype = parts[2].strip() if len(parts) >= 3 else ""
+        raw_feat_ids.append(fid or gname)
+        raw_gene_names.append(gname)
+        raw_feat_types.append(ftype)
 
     barcodes = _read_lines_maybe_gz(bc_file)
     obs_names = _make_unique_names([f"{matrix_id}__{bc}" for bc in barcodes])
 
-    if x_csr.shape != (len(obs_names), len(gene_names)):
+    if x_csr.shape != (len(obs_names), len(raw_gene_names)):
         raise SingleCellError(
             exit_code=EXIT_DATA,
             error_code="MATRIX_DIMENSION_MISMATCH",
             reason=(
                 f"矩阵 {matrix_id} 维度（{x_csr.shape[0]} 细胞 × {x_csr.shape[1]} 基因）"
-                f"与 barcodes（{len(obs_names)}）或 features（{len(gene_names)}）不一致。"
+                f"与 barcodes（{len(obs_names)}）或 features（{len(raw_gene_names)}）不一致。"
             ),
             suggestion="请检查该 10x 目录中的三个文件是否来自同一次导出且未损坏。",
             details={"matrix_id": matrix_id},
         )
 
+    # 只要 features.tsv(.gz) 第 3 列存在任意非空特征类型标注，即仅保留 Gene Expression 行，纯非 RNA 矩阵返回 NO_GENE_EXPRESSION_FEATURES
+    has_any_feat_type = any(bool(ft) for ft in raw_feat_types)
+    filtered_non_rna_ids: list[str] = []
+    if has_any_feat_type:
+        keep_indices = [
+            i for i, ft in enumerate(raw_feat_types) if ft.lower() == "gene expression"
+        ]
+        filtered_non_rna_ids = [
+            raw_feat_ids[i]
+            for i, ft in enumerate(raw_feat_types)
+            if ft.lower() != "gene expression"
+        ]
+        if not keep_indices:
+            raise SingleCellError(
+                exit_code=EXIT_DATA,
+                error_code="NO_GENE_EXPRESSION_FEATURES",
+                reason=f"10x 目录 {dir_path.name} 过滤非表达特征后未保留任何 Gene Expression 基因行。",
+                suggestion="请检查 features.tsv(.gz) 第 3 列特征类型标注是否正确，并确认输入包含 Gene Expression 表达矩阵。",
+                details={"matrix_id": matrix_id},
+            )
+        if len(keep_indices) < len(raw_gene_names):
+            x_csr = x_csr[:, keep_indices].tocsr()
+            x_csr.eliminate_zeros()
+            raw_gene_names = [raw_gene_names[i] for i in keep_indices]
+
+    gene_names = _make_unique_names(raw_gene_names)
+
     obs = pd.DataFrame(index=obs_names)
     obs["orig_barcode"] = barcodes
     obs["matrix_id"] = matrix_id
     var = pd.DataFrame(index=gene_names)
-    return ad.AnnData(X=x_csr, obs=obs, var=var, layers={"counts": x_csr.copy()})
+    adata = ad.AnnData(X=x_csr, obs=obs, var=var, layers={"counts": x_csr.copy()})
+    adata.uns["non_gene_expression_features_filtered"] = int(len(filtered_non_rna_ids))
+    adata.uns["filtered_non_gene_expression_ids"] = filtered_non_rna_ids
+    return adata
 
 
 def _read_single_unit(path: Path, matrix_id: str) -> ad.AnnData:
@@ -678,8 +715,8 @@ def _load_inputs_with_dedup(
             )
 
         initial_records = int(len(manifest_df))
-        seen_paths: set[str] = set()
-        seen_hashes: set[str] = set()
+        seen_paths: dict[str, tuple[str, str]] = {}
+        seen_hashes: dict[str, tuple[str, str]] = {}
         dedup_by_path = 0
         dedup_by_hash = 0
         unique_units: list[dict[str, Any]] = []
@@ -695,7 +732,7 @@ def _load_inputs_with_dedup(
                     reason="多矩阵清单中存在 `matrix_id`、`matrix_path` 或 `patient_id` 为空的行。",
                     suggestion="请补齐每行必填标识或删除空白行后重试。",
                 )
-            raw_path_obj = Path(raw_mp)
+            raw_path_obj = Path(raw_mp.replace("\\", "/"))
             norm_mp = normalize_path(raw_mp, input_path.parent)
             if not raw_path_obj.is_absolute():
                 manifest_root = _normalize_darwin_system_alias(
@@ -724,15 +761,49 @@ def _load_inputs_with_dedup(
                 )
             norm_key = os.path.normcase(str(norm_mp))
             if norm_key in seen_paths:
+                prev_pid, prev_mid = seen_paths[norm_key]
+                if prev_pid != pid:
+                    raise SingleCellError(
+                        exit_code=EXIT_DATA,
+                        error_code="CONFLICTING_MATRIX_PATIENT_ID",
+                        reason=(
+                            f"检测到清单中同一矩阵路径（`{prev_mid}` 与 `{mid}`）被标注为互相冲突的患者编号，"
+                            "严禁静默覆盖或合并。"
+                        ),
+                        suggestion=(
+                            "请在本地 `manifest_samples.csv` 中核对重复矩阵对应的真实 `patient_id` 映射并修正后重试"
+                            "（出于隐私隔离要求，终端报错不展示具体患者编号）。"
+                        ),
+                        details={"matrix_ids": [prev_mid, mid], "conflict_type": "path"},
+                    )
                 dedup_by_path += 1
                 continue
             content_hash = compute_content_sha256(norm_mp)
             if content_hash in seen_hashes:
+                prev_pid, prev_mid = seen_hashes[content_hash]
+                if prev_pid != pid:
+                    raise SingleCellError(
+                        exit_code=EXIT_DATA,
+                        error_code="CONFLICTING_MATRIX_PATIENT_ID",
+                        reason=(
+                            f"检测到清单中内容完全相同（SHA-256 一致）的矩阵（`{prev_mid}` 与 `{mid}`）被标注为互相冲突的患者编号，"
+                            "严禁静默覆盖或合并。"
+                        ),
+                        suggestion=(
+                            "请在本地 `manifest_samples.csv` 中核对内容重复矩阵的真实 `patient_id` 来源并修正后重试"
+                            "（出于隐私隔离要求，终端报错不展示具体患者编号）。"
+                        ),
+                        details={
+                            "matrix_ids": [prev_mid, mid],
+                            "content_sha256": content_hash,
+                            "conflict_type": "content_sha256",
+                        },
+                    )
                 dedup_by_hash += 1
                 continue
 
-            seen_paths.add(norm_key)
-            seen_hashes.add(content_hash)
+            seen_paths[norm_key] = (pid, mid)
+            seen_hashes[content_hash] = (pid, mid)
             input_hashes.append({"path": str(norm_mp), "sha256": content_hash})
             unique_units.append(
                 {
@@ -745,8 +816,17 @@ def _load_inputs_with_dedup(
             )
 
         adatas: list[ad.AnnData] = []
+        filtered_feature_id_union: set[str] = set()
+        fallback_filtered_max = 0
         for unit in unique_units:
             sub = _read_single_unit(unit["matrix_path"], unit["matrix_id"])
+            unit_filtered_ids = sub.uns.get("filtered_non_gene_expression_ids")
+            if isinstance(unit_filtered_ids, list):
+                filtered_feature_id_union.update(str(x) for x in unit_filtered_ids)
+            fallback_filtered_max = max(
+                fallback_filtered_max,
+                int(sub.uns.get("non_gene_expression_features_filtered", 0) or 0),
+            )
             pid = unit["patient_id"]
             mid = unit["matrix_id"]
             sub.obs[patient_col] = pid
@@ -779,6 +859,9 @@ def _load_inputs_with_dedup(
 
         adata = adatas[0] if len(adatas) == 1 else ad.concat(adatas, join="outer", fill_value=0.0)
         adata.X = sparse.csr_matrix(adata.X, dtype=np.float32)
+        non_rna_filtered = (
+            len(filtered_feature_id_union) if filtered_feature_id_union else fallback_filtered_max
+        )
         dedup_stats = {
             "input_mode": "manifest_samples",
             "initial_records": initial_records,
@@ -787,6 +870,8 @@ def _load_inputs_with_dedup(
             "dedup_removed_by_path": dedup_by_path,
             "dedup_removed_by_hash": dedup_by_hash,
             "dedup_removed_total": dedup_by_path + dedup_by_hash,
+            "non_gene_expression_features_filtered": int(non_rna_filtered),
+            "unmatched_barcode_cells_dropped": 0,
         }
         return adata, dedup_stats, input_hashes
 
@@ -794,8 +879,18 @@ def _load_inputs_with_dedup(
     content_hash = compute_content_sha256(input_path)
     input_hashes.append({"path": str(input_path), "sha256": content_hash})
     adata = _read_single_unit(input_path, input_path.stem or "M1")
+    non_rna_filtered = int(adata.uns.get("non_gene_expression_features_filtered", 0) or 0)
+    unmatched_barcode_cells_dropped = 0
+    obs_sample_col = next(
+        (
+            c
+            for c in (meta_sample_col, "sample_id", "sample", "geo_accession")
+            if c and c in adata.obs.columns
+        ),
+        None,
+    )
 
-    # 若 obs 中缺少 patient_col，尝试从 metadata 按 barcode/sample_id 或单患者回填
+    # 若 obs 中缺少 patient_col，尝试从 metadata 按 barcode / sample_id 或单患者回填；未匹配细胞一律排除，严禁并入虚拟患者
     if patient_col not in adata.obs.columns:
         bc_col = None
         for cand in ("barcode", "cell_id", "obs_name"):
@@ -803,25 +898,115 @@ def _load_inputs_with_dedup(
                 bc_col = cand
                 break
         if bc_col and meta_patient_col:
-            bc_map = dict(zip(meta_df[bc_col].astype(str), meta_df[meta_patient_col].astype(str), strict=True))
+            bc_map: dict[str, str] = {}
+            for b_raw, p_raw in zip(
+                meta_df[bc_col].tolist(), meta_df[meta_patient_col].tolist(), strict=True
+            ):
+                bk = _clean_str(b_raw)
+                pk = _clean_str(p_raw)
+                if not bk or not pk:
+                    continue
+                if bk in bc_map and bc_map[bk] != pk:
+                    raise SingleCellError(
+                        exit_code=EXIT_DATA,
+                        error_code="CONFLICTING_MATRIX_PATIENT_ID",
+                        reason=(
+                            f"元数据中细胞条形码 `{bk}` 同时映射到多个互相冲突的患者编号，"
+                            "严禁静默覆盖。"
+                        ),
+                        suggestion=(
+                            "请在本地 metadata 表中核对并修正冲突条形码对应的唯一 `patient_id` 后重试"
+                            "（出于隐私隔离要求，终端报错不展示具体患者编号）。"
+                        ),
+                        details={"barcode": bk, "conflict_type": "barcode_patient_id"},
+                    )
+                bc_map[bk] = pk
             orig_bc = adata.obs.get("orig_barcode", pd.Series(adata.obs_names, index=adata.obs_names))
-            adata.obs[patient_col] = orig_bc.astype(str).map(bc_map).fillna("P_UNKNOWN")
-        elif meta_patient_col and meta_df[meta_patient_col].nunique() == 1:
-            adata.obs[patient_col] = str(meta_df[meta_patient_col].iloc[0])
+            mapped_pid = orig_bc.map(lambda x: bc_map.get(_clean_str(x), ""))
+            keep_mask = mapped_pid.astype(str).str.len() > 0
+            unmatched_barcode_cells_dropped = int((~keep_mask).sum())
+            if unmatched_barcode_cells_dropped > 0:
+                adata = adata[keep_mask.to_numpy()].copy()
+                mapped_pid = mapped_pid.loc[keep_mask]
+            adata.obs[patient_col] = mapped_pid.astype(str).values
+        elif obs_sample_col and meta_sample_col and meta_patient_col:
+            sample_to_pid: dict[str, str] = {}
+            for s_raw, p_raw in zip(
+                meta_df[meta_sample_col].tolist(), meta_df[meta_patient_col].tolist(), strict=True
+            ):
+                sk = _clean_str(s_raw)
+                pk = _clean_str(p_raw)
+                if not sk or not pk:
+                    continue
+                if sk in sample_to_pid and sample_to_pid[sk] != pk:
+                    raise SingleCellError(
+                        exit_code=EXIT_DATA,
+                        error_code="CONFLICTING_MATRIX_PATIENT_ID",
+                        reason=f"元数据中样本 `{sk}` 同时对应多个冲突的患者编号，严禁静默覆盖。",
+                        suggestion="请在本地 metadata 表中修正该样本对应的唯一 `patient_id` 后重试。",
+                        details={"sample_id": sk},
+                    )
+                sample_to_pid[sk] = pk
+            mapped_pid = adata.obs[obs_sample_col].map(lambda x: sample_to_pid.get(_clean_str(x), ""))
+            keep_mask = mapped_pid.astype(str).str.len() > 0
+            unmatched_barcode_cells_dropped = int((~keep_mask).sum())
+            if unmatched_barcode_cells_dropped > 0:
+                adata = adata[keep_mask.to_numpy()].copy()
+                mapped_pid = mapped_pid.loc[keep_mask]
+            adata.obs[patient_col] = mapped_pid.astype(str).values
         else:
-            raise SingleCellError(
-                exit_code=EXIT_DATA,
-                error_code="MISSING_PATIENT_MAPPING",
-                reason=f"单矩阵输入中缺少患者编号列 `{patient_col}`，且无法从 metadata 自动按细胞条形码映射。",
-                suggestion=f"请在 .h5ad 的 obs 中包含 `{patient_col}` 列，或改用 `manifest_samples.csv` 清单传入各患者矩阵。",
+            valid_meta_pids = (
+                sorted({_clean_str(v) for v in meta_df[meta_patient_col].tolist() if _clean_str(v)})
+                if meta_patient_col
+                else []
             )
+            if len(valid_meta_pids) == 1:
+                adata.obs[patient_col] = valid_meta_pids[0]
+            else:
+                raise SingleCellError(
+                    exit_code=EXIT_DATA,
+                    error_code="MISSING_PATIENT_MAPPING",
+                    reason=f"单矩阵输入中缺少患者编号列 `{patient_col}`，且无法从 metadata 自动按细胞条形码、样本编号或唯一非空患者回填。",
+                    suggestion=f"请在 .h5ad 的 obs 中包含 `{patient_col}` 或 `sample_id` 列，或在 metadata 中提供有效非空患者编号映射后重试。",
+                )
+    else:
+        cleaned_existing_pid = adata.obs[patient_col].map(_clean_str)
+        invalid_mask = (cleaned_existing_pid == "") | (cleaned_existing_pid.str.upper() == "P_UNKNOWN")
+        if invalid_mask.any():
+            unmatched_barcode_cells_dropped += int(invalid_mask.sum())
+            keep_mask = ~invalid_mask
+            adata = adata[keep_mask.to_numpy()].copy()
+            cleaned_existing_pid = cleaned_existing_pid.loc[keep_mask]
+        adata.obs[patient_col] = cleaned_existing_pid.astype(str).values
+
+    if adata.n_obs == 0:
+        raise SingleCellError(
+            exit_code=EXIT_DATA,
+            error_code="NO_MATCHED_PATIENT_CELLS",
+            reason="排除未匹配患者身份的条形码细胞后未剩余任何有效细胞。",
+            suggestion="请核对矩阵条形码/样本编号与 metadata 映射表是否一致后重试。",
+            details={"unmatched_barcode_cells_dropped": int(unmatched_barcode_cells_dropped)},
+        )
 
     for col in (group_col, batch_col, pair_col):
         if col and col not in adata.obs.columns:
-            mapped = adata.obs[patient_col].astype(str).map(
-                lambda p, c=col: _clean_str(meta_by_patient.get(p, {}).get(c)) or "NA"
-            )
-            adata.obs[col] = mapped
+            if obs_sample_col and meta_by_sample:
+                mapped = [
+                    _clean_str(meta_by_sample.get(_clean_str(s), {}).get(col))
+                    or _clean_str(meta_by_patient.get(_clean_str(p), {}).get(col))
+                    or "NA"
+                    for s, p in zip(
+                        adata.obs[obs_sample_col].tolist(),
+                        adata.obs[patient_col].tolist(),
+                        strict=True,
+                    )
+                ]
+                adata.obs[col] = mapped
+            else:
+                mapped = adata.obs[patient_col].astype(str).map(
+                    lambda p, c=col: _clean_str(meta_by_patient.get(p, {}).get(c)) or "NA"
+                )
+                adata.obs[col] = mapped
 
     dedup_stats = {
         "input_mode": "single_10x_dir" if input_path.is_dir() else "single_h5ad",
@@ -831,6 +1016,8 @@ def _load_inputs_with_dedup(
         "dedup_removed_by_path": 0,
         "dedup_removed_by_hash": 0,
         "dedup_removed_total": 0,
+        "non_gene_expression_features_filtered": int(non_rna_filtered),
+        "unmatched_barcode_cells_dropped": int(unmatched_barcode_cells_dropped),
     }
     return adata, dedup_stats, input_hashes
 
@@ -1311,6 +1498,7 @@ def _extract_cross_patient_signature(
     patient_col: str,
     min_cells_per_patient: int,
     min_patient_fraction: float,
+    warnings_list: list[str] | None = None,
 ) -> tuple[pd.DataFrame, list[str], dict[str, Any]]:
     """逐独立患者检验目标亚群上调方向，强制过滤单患者驱动假特征。"""
     x_csr = sparse.csr_matrix(adata.X, dtype=np.float32)
@@ -1397,13 +1585,25 @@ def _extract_cross_patient_signature(
     )
 
     is_mt = np.array([g.upper().startswith("MT-") or g.upper().startswith("MT_") for g in genes], dtype=bool)
-    min_patients_req = 2 if n_eval >= 2 else 1
-    selected_mask = (
-        (~is_mt)
-        & (patient_up_frac >= float(min_patient_fraction))
-        & (n_patients_up >= min_patients_req)
-        & (median_patient_lfc > 0.25)
-    )
+    signature_scope = "cell_identity_marker"
+    if n_eval < 2:
+        # 严格禁止单患者生成“跨患者一致特征”：所有基因 selected 强制置 False
+        signature_status = "insufficient_patients_lt2"
+        selected_mask = np.zeros(n_genes, dtype=bool)
+        if warnings_list is not None:
+            warnings_list.append(
+                f"跨患者特征阻断提醒：目标细胞类型 `{target_celltype}` 过滤后仅剩 {n_eval} 位可评估独立患者（< 2），"
+                "按统计规范严禁降为单患者提取跨患者一致特征，所有基因 `selected` 已置 False（signature_status=insufficient_patients_lt2）。"
+            )
+    else:
+        signature_status = "ok"
+        min_patients_req = 2
+        selected_mask = (
+            (~is_mt)
+            & (patient_up_frac >= float(min_patient_fraction))
+            & (n_patients_up >= min_patients_req)
+            & (median_patient_lfc > 0.25)
+        )
 
     # 识别被过滤掉的单患者驱动假阳性（用于透明记录）
     filtered_single_patient = (
@@ -1417,6 +1617,8 @@ def _extract_cross_patient_signature(
         {
             "gene": genes,
             "selected": selected_mask,
+            "signature_status": signature_status,
+            "signature_scope": signature_scope,
             "n_patients_evaluated": n_eval,
             "n_patients_up": n_patients_up.astype(int),
             "patient_up_fraction": np.round(patient_up_frac, 4),
@@ -1436,6 +1638,8 @@ def _extract_cross_patient_signature(
     selected_genes = df.loc[df["selected"], "gene"].astype(str).tolist()[:50]
     sig_stats = {
         "target_celltype": target_celltype,
+        "signature_status": signature_status,
+        "signature_scope": signature_scope,
         "n_patients_evaluated": n_eval,
         "min_patient_fraction": float(min_patient_fraction),
         "n_selected_genes": len(selected_genes),
@@ -1509,7 +1713,17 @@ def _run_offline_enrichment(
 
     if not mapped_sets:
         return pd.DataFrame(
-            columns=["pathway", "method", "nes", "pvalue", "padj", "overlap_count", "gene_set_size", "leading_genes"]
+            columns=[
+                "pathway",
+                "method",
+                "nes",
+                "pvalue",
+                "gsea_perm_fdr",
+                "padj",
+                "overlap_count",
+                "gene_set_size",
+                "leading_genes",
+            ]
         )
 
     # 1) 优先尝试 gseapy.prerank（纯本地离线）
@@ -1552,13 +1766,14 @@ def _run_offline_enrichment(
                         "method": "gseapy_prerank_offline",
                         "nes": round(nes, 4) if not math.isnan(nes) else np.nan,
                         "pvalue": pval,
+                        "gsea_perm_fdr": fdr,
                         "padj": fdr,
                         "overlap_count": ov_cnt,
                         "gene_set_size": len(mapped_sets.get(pw, [])),
                         "leading_genes": lead,
                     }
                 )
-            return pd.DataFrame(out_rows).sort_values("padj", ascending=True, na_position="last").reset_index(drop=True)
+            return pd.DataFrame(out_rows).sort_values("gsea_perm_fdr", ascending=True, na_position="last").reset_index(drop=True)
         fallback_reason = "gseapy.prerank 未返回有效通路条目"
     except Exception as exc:
         fallback_reason = f"gseapy.prerank 运行异常（{type(exc).__name__}: {exc}）"
@@ -1589,6 +1804,7 @@ def _run_offline_enrichment(
                 "method": "offline_ora_hypergeom",
                 "nes": np.nan,
                 "pvalue": pval,
+                "gsea_perm_fdr": np.nan,
                 "padj": np.nan,
                 "overlap_count": k,
                 "gene_set_size": len(gs_set),
@@ -1600,6 +1816,109 @@ def _run_offline_enrichment(
         for r, q in zip(rows, padjs, strict=True):
             r["padj"] = float(q)
     return pd.DataFrame(rows).sort_values("padj", ascending=True).reset_index(drop=True)
+
+
+def _compute_sc_member_gene_directions(
+    de_df: pd.DataFrame,
+    *,
+    gmt_path: Path | None,
+    pw_df: pd.DataFrame | None,
+    selected_genes: list[str] | None,
+    target_celltype: str,
+) -> tuple[pd.DataFrame, int]:
+    """基于真实差异结果计算通路/特征基因集全部成员方向与显著反向成员数，产出 member_gene_directions.csv。"""
+    cols = [
+        "pathway",
+        "gene",
+        "effect",
+        "direction",
+        "p_value",
+        "opposes_pathway_direction",
+        "missing_rate",
+    ]
+    if de_df is None or de_df.empty or "gene" not in de_df.columns:
+        return pd.DataFrame(columns=cols), 0
+
+    de_lookup: dict[str, tuple[float, float]] = {}
+    for _, r in de_df.iterrows():
+        g = str(r["gene"])
+        lfc = pd.to_numeric(r.get("log2FoldChange", np.nan), errors="coerce")
+        pv = pd.to_numeric(r.get("pvalue", np.nan), errors="coerce")
+        de_lookup[g.upper()] = (
+            float(lfc) if pd.notna(lfc) else float("nan"),
+            float(pv) if pd.notna(pv) else float("nan"),
+        )
+    upper_to_real = {str(g).upper(): str(g) for g in de_df["gene"].astype(str).tolist()}
+
+    sets_with_sign: list[tuple[str, list[str], float]] = []
+    if gmt_path is not None and pw_df is not None and not pw_df.empty:
+        gene_sets = _parse_gmt(gmt_path)
+        for _, prow in pw_df.iterrows():
+            pw_name = str(prow.get("pathway", ""))
+            raw_members = gene_sets.get(pw_name, [])
+            if not raw_members:
+                continue
+            nes_val = pd.to_numeric(prow.get("nes", np.nan), errors="coerce")
+            if pd.notna(nes_val) and math.isfinite(float(nes_val)) and abs(float(nes_val)) > 1e-12:
+                pw_sign = 1.0 if float(nes_val) > 0.0 else -1.0
+            else:
+                lfcs = [
+                    de_lookup[g.upper()][0]
+                    for g in raw_members
+                    if g.upper() in de_lookup and math.isfinite(de_lookup[g.upper()][0])
+                ]
+                med = float(np.median(lfcs)) if lfcs else 0.0
+                pw_sign = 1.0 if med > 1e-12 else (-1.0 if med < -1e-12 else 0.0)
+            sets_with_sign.append((pw_name, raw_members, pw_sign))
+    elif selected_genes:
+        lfcs = [
+            de_lookup[g.upper()][0]
+            for g in selected_genes
+            if g.upper() in de_lookup and math.isfinite(de_lookup[g.upper()][0])
+        ]
+        med = float(np.median(lfcs)) if lfcs else 0.0
+        pw_sign = 1.0 if med > 1e-12 else (-1.0 if med < -1e-12 else 0.0)
+        sets_with_sign.append((f"signature:{target_celltype}", list(selected_genes), pw_sign))
+
+    rows: list[dict[str, Any]] = []
+    for pw_name, members, pw_sign in sets_with_sign:
+        for g in members:
+            gu = str(g).upper()
+            if gu in de_lookup:
+                eff, pv = de_lookup[gu]
+                real_g = upper_to_real.get(gu, str(g))
+                miss = 0.0 if math.isfinite(eff) else 1.0
+            else:
+                eff, pv = float("nan"), float("nan")
+                real_g = str(g)
+                miss = 1.0
+            if math.isfinite(eff) and abs(eff) > 1e-12:
+                direction = "positive" if eff > 0.0 else "negative"
+            else:
+                direction = "neutral"
+            opposes = bool(pw_sign != 0.0 and math.isfinite(eff) and (eff * pw_sign < -1e-12))
+            rows.append(
+                {
+                    "pathway": pw_name,
+                    "gene": real_g,
+                    "effect": round(eff, 6) if math.isfinite(eff) else np.nan,
+                    "direction": direction,
+                    "p_value": pv if math.isfinite(pv) else np.nan,
+                    "opposes_pathway_direction": opposes,
+                    "missing_rate": miss,
+                }
+            )
+
+    mem_df = pd.DataFrame(rows, columns=cols)
+    if mem_df.empty:
+        return mem_df, 0
+    n_sig_opposing = int(
+        (
+            mem_df["opposes_pathway_direction"].astype(bool)
+            & (pd.to_numeric(mem_df["p_value"], errors="coerce").fillna(1.0) < 0.05)
+        ).sum()
+    )
+    return mem_df, n_sig_opposing
 
 
 def _run_pseudobulk_de(
@@ -1618,6 +1937,7 @@ def _run_pseudobulk_de(
     tables_dir: Path,
     figures_dir: Path,
     warnings_list: list[str],
+    selected_genes: list[str] | None = None,
 ) -> tuple[dict[str, Any], list[str], list[dict[str, Any]]]:
     """目标亚群内按 (patient_id, group) 聚合原始整数计数，保护配对设计并自动分流 PyDESeq2 / 探索模式。"""
     generated_tables: list[str] = []
@@ -1969,18 +2289,39 @@ def _run_pseudobulk_de(
     n_sig_dn = int(((res_df["padj"].fillna(1.0) < 0.05) & (res_df["log2FoldChange"].fillna(0.0) < -0.5)).sum())
 
     pw_summary: dict[str, Any] | None = None
+    pw_df: pd.DataFrame | None = None
     if gmt_path is not None:
         pw_df = _run_offline_enrichment(res_df, gmt_path, seed=seed, warnings_list=warnings_list)
         pw_csv = tables_dir / "pathway_enrichment.csv"
         _write_csv(pw_csv, pw_df)
         generated_tables.append("tables/pathway_enrichment.csv")
-        if not pw_df.empty:
-            pw_fig = _plot_pathway_bubble(pw_df, target_celltype, figures_dir)
-            generated_figures.append(pw_fig)
         pw_summary = {
             "n_pathways_tested": int(len(pw_df)),
             "top_pathways": pw_df["pathway"].head(5).astype(str).tolist() if not pw_df.empty else [],
         }
+
+    # 有真实差异结果时计算全部成员基因方向与显著反向成员数，产出 tables/member_gene_directions.csv 并真实回填审计值
+    mem_dir_df, n_sig_opposing = _compute_sc_member_gene_directions(
+        res_df,
+        gmt_path=gmt_path,
+        pw_df=pw_df,
+        selected_genes=selected_genes,
+        target_celltype=target_celltype,
+    )
+    mem_dir_path = tables_dir / "member_gene_directions.csv"
+    _write_csv(mem_dir_path, mem_dir_df)
+    member_table_written = mem_dir_path.is_file()
+    generated_tables.append("tables/member_gene_directions.csv")
+
+    if pw_df is not None and not pw_df.empty:
+        pw_fig = _plot_pathway_bubble(
+            pw_df,
+            target_celltype,
+            figures_dir,
+            omitted_opposing_members=0 if member_table_written else n_sig_opposing,
+            n_significant_opposing_members=n_sig_opposing,
+        )
+        generated_figures.append(pw_fig)
 
     pb_info: dict[str, Any] = {
         "pseudobulk_mode": "pydeseq2",
@@ -2004,6 +2345,11 @@ def _run_pseudobulk_de(
         "excluded_cells_other_groups": excluded_cells_total,
         "excluded_target_cells_other_groups": excluded_target_cells,
         "excluded_patients_other_groups": excluded_patients_total,
+        "member_gene_directions_summary": {
+            "n_members_evaluated": int(len(mem_dir_df)),
+            "n_opposing_direction": int(mem_dir_df["opposes_pathway_direction"].sum()) if not mem_dir_df.empty else 0,
+            "n_significant_opposing_p005": int(n_sig_opposing),
+        },
     }
     if pw_summary is not None:
         pb_info["pathway_enrichment"] = pw_summary
@@ -2239,14 +2585,36 @@ def _plot_pathway_bubble(
     pw_df: pd.DataFrame,
     target_celltype: str,
     figures_dir: Path,
+    *,
+    omitted_opposing_members: int = 0,
+    n_significant_opposing_members: int | None = None,
 ) -> dict[str, Any]:
     apply_academic_style(font_size=10.0)
     top_pw = pw_df.head(12).iloc[::-1].copy()
-    top_pw["neg_log10_q"] = -np.log10(pd.to_numeric(top_pw["padj"], errors="coerce").fillna(1.0).clip(lower=1e-20))
+    is_gsea_perm = bool(
+        (
+            "method" in top_pw.columns
+            and top_pw["method"].astype(str).str.contains("gseapy_prerank", case=False, na=False).any()
+        )
+        or (
+            "gsea_perm_fdr" in top_pw.columns
+            and pd.to_numeric(top_pw["gsea_perm_fdr"], errors="coerce").notna().any()
+        )
+    )
+    if is_gsea_perm and "gsea_perm_fdr" in top_pw.columns:
+        fdr_series = pd.to_numeric(top_pw["gsea_perm_fdr"], errors="coerce").fillna(
+            pd.to_numeric(top_pw.get("padj", 1.0), errors="coerce")
+        )
+        fdr_axis_label = "-log10(gsea_perm_fdr)"
+    else:
+        fdr_series = pd.to_numeric(top_pw["padj"], errors="coerce")
+        fdr_axis_label = "-log10(gsea_perm_fdr)" if is_gsea_perm else "-log10(BH-FDR)"
+
+    top_pw["neg_log10_q"] = -np.log10(fdr_series.fillna(1.0).clip(lower=1e-20))
     nes_numeric = pd.to_numeric(top_pw["nes"], errors="coerce")
 
     fig, ax = plt.subplots(figsize=(7.2, max(4.0, 0.45 * len(top_pw) + 1.8)))
-    # 严禁在同一 X 轴混画 NES 与 -log10(FDR)：仅当全部条目 NES 非空时用 NES，否则统一用 -log10(BH-FDR)
+    # 严禁在同一 X 轴混画 NES 与 -log10(FDR)：仅当全部条目 NES 非空时用 NES，否则统一用 -log10(FDR)
     use_nes = bool(len(top_pw) > 0 and nes_numeric.notna().all())
     if use_nes:
         x_vals = nes_numeric.astype(float)
@@ -2254,7 +2622,7 @@ def _plot_pathway_bubble(
         x_unit = "nes"
     else:
         x_vals = top_pw["neg_log10_q"].astype(float)
-        x_label = "-log10(BH-FDR)"
+        x_label = fdr_axis_label
         x_unit = "neg_log10_fdr"
 
     sizes = np.clip(top_pw["overlap_count"].astype(float) * 28.0, 40.0, 320.0)
@@ -2265,7 +2633,7 @@ def _plot_pathway_bubble(
     ax.set_xlabel(x_label)
     ax.set_title(f"Offline Pathway Enrichment ({target_celltype})")
     cbar = fig.colorbar(sc, ax=ax, pad=0.02, shrink=0.82)
-    cbar.set_label("-log10(BH-FDR)")
+    cbar.set_label(fdr_axis_label)
     fig.tight_layout()
 
     saved = save_figure(fig, figures_dir, "pathway_enrichment_bubble", formats=("png", "svg"), dpi=300)
@@ -2285,10 +2653,15 @@ def _plot_pathway_bubble(
             "source_data": "tables/pathway_enrichment.csv",
             "source_is_private": False,
             "clipped_significant_points": 0,
-            "plotted_color_categories": ["-log10(BH-FDR)"],
-            "legend_color_categories": ["-log10(BH-FDR)"],
+            "plotted_color_categories": [fdr_axis_label],
+            "legend_color_categories": [fdr_axis_label],
             "x_axis_units": [x_unit],
-            "omitted_opposing_members": 0,
+            "n_significant_opposing_members": int(
+                n_significant_opposing_members
+                if n_significant_opposing_members is not None
+                else omitted_opposing_members
+            ),
+            "omitted_opposing_members": int(omitted_opposing_members),
         },
     }
 
@@ -2438,6 +2811,16 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
     input_hashes.append({"path": str(meta_path), "sha256": _sha256_file(meta_path)})
 
     warnings_list: list[str] = []
+    if int(dedup_stats.get("non_gene_expression_features_filtered", 0)) > 0:
+        warnings_list.append(
+            f"10x 非基因表达特征过滤提醒：已自动过滤 {dedup_stats['non_gene_expression_features_filtered']} 个非 Gene Expression 特征"
+            "（如 Antibody Capture / CRISPR），仅保留 Gene Expression 行进入下游表达与差异分析。"
+        )
+    if int(dedup_stats.get("unmatched_barcode_cells_dropped", 0)) > 0:
+        warnings_list.append(
+            f"未匹配条形码剔除提醒：共有 {dedup_stats['unmatched_barcode_cells_dropped']} 个细胞无法匹配到有效患者编号，"
+            "已自动排除并严禁并入虚拟患者参与患者级检验。"
+        )
 
     # 2. 稀疏自适应质控
     adata, qc_stats = _sparse_qc_filter(adata, warnings_list)
@@ -2476,6 +2859,7 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         patient_col=args.patient_col,
         min_cells_per_patient=int(args.min_cells_per_patient),
         min_patient_fraction=float(args.min_patient_fraction),
+        warnings_list=warnings_list,
     )
 
     # 6. 创建输出目录并写出基础表与图
@@ -2489,6 +2873,8 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         {
             "schema_version": "1.0",
             "target_celltype": target_ct,
+            "signature_status": sig_stats["signature_status"],
+            "signature_scope": sig_stats["signature_scope"],
             "min_patient_fraction": float(args.min_patient_fraction),
             "n_patients_evaluated": sig_stats["n_patients_evaluated"],
             "n_selected_genes": len(selected_genes),
@@ -2501,9 +2887,10 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         "tables/cluster_markers.csv",
         "tables/signature_genes.csv",
     ]
+    sig_fig = _plot_cross_patient_signature(sig_df, target_ct, float(args.min_patient_fraction), figures_dir)
     all_figures = [
         _plot_marker_dotplot(adata, markers_df, figures_dir),
-        _plot_cross_patient_signature(sig_df, target_ct, float(args.min_patient_fraction), figures_dir),
+        sig_fig,
     ]
 
     # 7. 逐亚群患者级 Pseudobulk 差异与可选离线通路富集
@@ -2522,7 +2909,18 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         tables_dir=tables_dir,
         figures_dir=figures_dir,
         warnings_list=warnings_list,
+        selected_genes=selected_genes,
     )
+    if gmt_path is None and isinstance(pb_info.get("member_gene_directions_summary"), dict):
+        n_sig_opp_sc = int(pb_info["member_gene_directions_summary"].get("n_significant_opposing_p005", 0))
+        member_table_written = (tables_dir / "member_gene_directions.csv").is_file()
+        if isinstance(sig_fig.get("audit"), dict):
+            sig_fig["audit"]["n_significant_opposing_members"] = n_sig_opp_sc
+            sig_fig["audit"]["omitted_opposing_members"] = (
+                0 if member_table_written else n_sig_opp_sc
+            )
+            if member_table_written:
+                sig_fig["audit"]["member_directions_table"] = "tables/member_gene_directions.csv"
     all_tables.extend(pb_tables)
     all_figures.extend(pb_figures)
 
@@ -2638,6 +3036,8 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         "schema_version": "1.0",
         "tool": "singlecell.py",
         "dedup_and_attrition": attrition_dict,
+        "non_gene_expression_features_filtered": int(dedup_stats.get("non_gene_expression_features_filtered", 0)),
+        "unmatched_barcode_cells_dropped": int(dedup_stats.get("unmatched_barcode_cells_dropped", 0)),
         "warnings": warnings_list,
         "cluster_method": cluster_method_used,
         "n_clusters": n_clusters,
@@ -2645,6 +3045,8 @@ def cmd_run(args: argparse.Namespace, raw_argv: list[str]) -> int:
         "unknown_clusters_present": "Unknown" in celltype_counts,
         "overrides_applied": overrides,
         "target_celltype": target_ct,
+        "signature_status": sig_stats["signature_status"],
+        "signature_scope": sig_stats["signature_scope"],
         "signature": {
             **sig_stats,
             "top_genes": selected_genes[:20],

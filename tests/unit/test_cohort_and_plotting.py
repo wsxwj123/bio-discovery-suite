@@ -56,7 +56,7 @@ def test_pyproject_toml_pep621_and_permissive_only() -> None:
 
     # Python 3.10 兼容解析：检查核心字段与依赖声明
     assert 'name = "bio-discovery-suite"' in raw
-    assert 'version = "0.2.0"' in raw
+    assert 'version = "0.3.0"' in raw
     assert 'license = "MIT"' in raw
     assert 'requires-python = ">=3.10"' in raw
     assert "pydeseq2>=0.5.0,<0.7.0" in raw
@@ -2514,7 +2514,12 @@ def _make_unit_formal_assets(
                 "status": "PASS",
                 "p0_open_count": 0,
                 "reviewed_runs": ["u_formal_1"],
-                "checklist": {f"c{i:02d}": True for i in range(1, 11)},
+                "reviewed_table_hashes": {
+                    "u_formal_1:tables/03_validation_results.csv": plotting._sha256_file(
+                        run_dir / "tables" / "03_validation_results.csv"
+                    )
+                },
+                "checklist": {k: True for k in plotting.STANDARD_REDTEAM_CHECKLIST_KEYS},
             },
             ensure_ascii=False,
         ),
@@ -2613,11 +2618,11 @@ def test_v020_plotting_formal_direction_nonfinite_fidelity_and_xss(
     rc_dir, pay_dir = _run_spec(spec_wrong_dir, "out_wrong_dir")
     assert rc_dir == 20 and pay_dir["error_code"] == "CLAIM_CONTRADICTS_TABLE"
 
-    # 3) fdr_col 指定为 raw p_value -> 严禁回退 -> FACT_BINDING_FDR_MISSING
+    # 3) fdr_col 指定为未校正列 p_value -> 不在白名单内 -> FACT_BINDING_FDR_INVALID_COL
     spec_raw_p = json.loads(json.dumps(base_spec))
     spec_raw_p["fact_bindings"][0]["fdr_col"] = "p_value"
     rc_p, pay_p = _run_spec(spec_raw_p, "out_raw_p")
-    assert rc_p == 20 and pay_p["error_code"] == "FACT_BINDING_FDR_MISSING"
+    assert rc_p == 20 and pay_p["error_code"] == "FACT_BINDING_FDR_INVALID_COL"
 
     # 4) 底表含 NaN -> FACT_BINDING_NON_FINITE
     assets_nan = _make_unit_formal_assets(
@@ -2842,3 +2847,714 @@ def test_v020_formal_dir_input_missing_hashes_oob_privacy_index_and_bulk_noise(
     assert rc_bscr == 0
     bulk_summary = json.loads((out_bulk_scr / "cohort_agent_summary.json").read_text(encoding="utf-8"))
     assert bulk_summary.get("warnings") == [], f"纯 Bulk 队列不应输出单细胞分选噪声告警: {bulk_summary}"
+
+
+# ---------------------------------------------------------------------------
+# 9. v0.3.0 专项白盒单测：cohort study_hit/clearance 与 plotting draft/formal 门禁
+# ---------------------------------------------------------------------------
+
+
+def test_v030_cohort_online_study_hit_and_per_cohort_sorting_clearance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证在线检索 study_hit 与患者解耦、逐队列独立 cell_sorting_audit 及 qc execution_ok/scientific_clearance。"""
+
+    class _FakeOnlineResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._data = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self) -> _FakeOnlineResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    class _FakeOnlineOpener:
+        def open(self, url: str, timeout: int = 20) -> _FakeOnlineResp:
+            if "eutils.ncbi.nlm.nih.gov" in url:
+                return _FakeOnlineResp({"esearchresult": {"idlist": ["200123456", "200654321"]}})
+            return _FakeOnlineResp(
+                {
+                    "data": {
+                        "hits": [
+                            {"project_id": "TARGET-OS", "name": "Osteosarcoma"},
+                            {"project_id": "TCGA-BRCA", "name": "Breast Cancer"},
+                        ]
+                    }
+                }
+            )
+
+    monkeypatch.setattr(cohort, "_build_safe_opener", lambda: _FakeOnlineOpener())
+    online_recs = cohort._query_online_sources("Osteosarcoma", ["geo", "gdc"], "Homo sapiens")
+    assert len(online_recs) == 3
+    for rec in online_recs:
+        assert rec["record_type"] == "study_hit"
+        assert rec["patient_id"] == ""
+        assert rec["sample_id"] == ""
+
+    out_online = tmp_path / "screen_online"
+    rc_on = cohort.main(
+        [
+            "screen",
+            "--query",
+            "Osteosarcoma",
+            "--sources",
+            "geo,gdc",
+            "--output-dir",
+            str(out_online),
+            "--json",
+        ]
+    )
+    assert rc_on == 0
+    on_summary = json.loads((out_online / "cohort_agent_summary.json").read_text(encoding="utf-8"))
+    assert on_summary["unique_patients"] == 0
+    assert on_summary["ambiguity_count"] == 0
+    assert all(c["record_type"] == "study_hit" and c["unique_patients"] == 0 for c in on_summary["cohorts"])
+
+    # 逐队列独立 cell_sorting_audit（一队列不兼容阻断，另一队列兼容且有证据放行）
+    multi_csv = tmp_path / "multi_scrna_screen.csv"
+    pd.DataFrame(
+        [
+            {
+                "cohort_id": "C_IMMUNE_ONLY",
+                "sample_id": "S1",
+                "patient_id": "P1",
+                "data_type": "scrna_counts",
+                "cell_sorting": "cd45_enriched",
+                "sorting_evidence": "FACS CD45+",
+                "target_compartment": "malignant_epithelial",
+            },
+            {
+                "cohort_id": "C_UNSORTED",
+                "sample_id": "S2",
+                "patient_id": "P2",
+                "data_type": "scrna_counts",
+                "cell_sorting": "unsorted",
+                "sorting_evidence": "Whole tissue unsorted",
+                "target_compartment": "malignant_epithelial",
+            },
+        ]
+    ).to_csv(multi_csv, index=False)
+    out_multi = tmp_path / "screen_multi"
+    assert cohort.main(["screen", "--input", str(multi_csv), "--output-dir", str(out_multi), "--offline", "--json"]) == 0
+    multi_sum = json.loads((out_multi / "cohort_agent_summary.json").read_text(encoding="utf-8"))
+    by_cid = {c["cohort_id"]: c for c in multi_sum["cohorts"]}
+    assert by_cid["C_IMMUNE_ONLY"]["cell_sorting_audit"]["recommendation_status"] == "incompatible_compartment"
+    assert by_cid["C_IMMUNE_ONLY"]["scientific_clearance"] == "blocked_incompatible_compartment"
+    assert by_cid["C_IMMUNE_ONLY"]["capabilities"]["scrna"]["eligible"] is False
+    assert by_cid["C_UNSORTED"]["cell_sorting_audit"]["recommendation_status"] == "standard"
+    assert by_cid["C_UNSORTED"]["scientific_clearance"] == "cleared"
+
+    # qc 显式区分 execution_ok 与三档 scientific_clearance
+    qc_meta = tmp_path / "qc_meta.csv"
+    pd.DataFrame([{"sample_id": "S1", "patient_id": "P1"}, {"sample_id": "S2", "patient_id": "P2"}]).to_csv(
+        qc_meta, index=False
+    )
+    for tag, extra_args, expected_clearance in (
+        (
+            "blk",
+            ["--cell-sorting", "cd45_enriched", "--sorting-evidence", "FACS", "--target-compartment", "malignant_epithelial"],
+            "blocked_incompatible_compartment",
+        ),
+        (
+            "exp_unknown",
+            ["--cell-sorting", "unknown", "--target-compartment", "malignant_epithelial"],
+            "exploratory_only",
+        ),
+        (
+            "exp_no_ev",
+            ["--cell-sorting", "unsorted", "--target-compartment", "malignant_epithelial"],
+            "exploratory_only",
+        ),
+        (
+            "clr",
+            ["--cell-sorting", "unsorted", "--sorting-evidence", "Unsorted Methods", "--target-compartment", "malignant_epithelial"],
+            "cleared",
+        ),
+    ):
+        out_qc = tmp_path / f"qc_{tag}"
+        rc_q = cohort.main(
+            ["qc", "--purpose", "scrna", "--metadata", str(qc_meta), "--patient-col", "patient_id", "--output-dir", str(out_qc), *extra_args, "--json"]
+        )
+        assert rc_q == 0
+        q_sum = json.loads((out_qc / "qc_agent_summary.json").read_text(encoding="utf-8"))
+        assert q_sum["execution_ok"] is True
+        assert q_sum["scientific_clearance"] == expected_clearance
+        q_md = (out_qc / "qc_summary.md").read_text(encoding="utf-8")
+        assert expected_clearance in q_md
+
+
+def test_v030_plotting_draft_manifest_and_hardened_formal_gates(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """覆盖 draft 自动清单、compat 诚实文案、formal 10 项规范键/审后改表/未绑定 confirmed/模型失效/合法 inconclusive 与相对根路径解析。"""
+    assets = _make_unit_formal_assets(
+        tmp_path / "v030_case",
+        table_rows=[
+            {
+                "endpoint": "OS",
+                "model": "multivariate",
+                "n_patients": 50,
+                "n_events": 22,
+                "hr": 0.62,
+                "ci_lower": 0.41,
+                "ci_upper": 0.93,
+                "p_value": 0.008,
+                "bh_fdr": 0.02,
+                "converged": True,
+                "cox_converged": True,
+                "hc3_valid": True,
+                "used_l2_fallback": False,
+                "penalizer_used": 0.0,
+            },
+            {
+                "endpoint": "BAD_CONV",
+                "model": "multivariate",
+                "hr": 0.55,
+                "ci_lower": 0.35,
+                "ci_upper": 0.85,
+                "bh_fdr": 0.01,
+                "converged": False,
+            },
+            {
+                "endpoint": "BAD_L2",
+                "model": "multivariate",
+                "hr": 0.58,
+                "ci_lower": 0.38,
+                "ci_upper": 0.88,
+                "bh_fdr": 0.01,
+                "used_l2_fallback": True,
+            },
+            {
+                "endpoint": "BAD_PEN",
+                "model": "multivariate",
+                "hr": 0.59,
+                "ci_lower": 0.39,
+                "ci_upper": 0.89,
+                "bh_fdr": 0.01,
+                "penalizer_used": 0.1,
+            },
+        ],
+    )
+    run_dir = assets["meta"].parent
+    # 添加个体隐私表，确认 draft 自动提取 fact_bindings 会跳过隐私表
+    priv_csv = run_dir / "tables" / "patient_scores.csv"
+    pd.DataFrame([{"patient_id": "P1", "beta": 1.5, "bh_fdr": 0.001}]).to_csv(priv_csv, index=False)
+    meta_obj = json.loads(assets["meta"].read_text(encoding="utf-8"))
+    meta_obj["tables"].append("tables/patient_scores.csv")
+    assets["meta"].write_text(json.dumps(meta_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    base_spec: dict[str, Any] = {
+        "project_title": "v0.3.0 交付门禁白盒验证",
+        "research_question": "检验 draft 清单与 formal 全量防线",
+        "verdict": "confirmed",
+        "verdict_summary": "多因素 OS 显著负向保护关联。",
+        "confirmed_findings": [{"title": "OS 显著", "text": "高分与死亡风险降低相关。", "figure_id": "fig1"}],
+        "exploratory_clues": [],
+        "negative_results": [],
+        "limitations_and_confounders": ["单中心验证局限。"],
+        "wetlab_priorities": ["小规模临床复核。"],
+        "figure_notes": {"fig1": "森林图。"},
+    }
+    draft_spec_path = tmp_path / "draft_spec.json"
+    draft_spec_path.write_text(json.dumps(base_spec, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 1) draft 模式产出草稿报告与 draft_review_manifest.json
+    out_draft = tmp_path / "out_draft"
+    capsys.readouterr()
+    rc_draft = plotting.main(
+        [
+            "report",
+            "--mode",
+            "draft",
+            "--runs",
+            str(assets["meta"]),
+            "--summary-spec",
+            str(draft_spec_path),
+            "--output-dir",
+            str(out_draft),
+            "--json",
+        ]
+    )
+    draft_payload = json.loads(capsys.readouterr().out)
+    assert rc_draft == 0 and draft_payload["delivery_mode"] == "draft"
+    manifest_p = Path(draft_payload["outputs"]["draft_review_manifest"])
+    assert manifest_p == out_draft / "draft_review_manifest.json" and manifest_p.is_file()
+    manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    assert manifest["fact_bindings"] and all(
+        "patient_scores.csv" not in b["table"] for b in manifest["fact_bindings"]
+    )
+    assert "u_formal_1:tables/03_validation_results.csv" in manifest["table_hashes"]
+    assert "u_formal_1:figures/fig1.png" in manifest["figure_hashes"]
+    assert re.fullmatch(r"[0-9a-f]{64}", manifest["draft_summary_sha256"])
+    assert manifest["redteam_checklist_template"] == {
+        k: False for k in plotting.STANDARD_REDTEAM_CHECKLIST_KEYS
+    }
+    assert "草稿模式·待独立红队审稿" in (out_draft / "report.md").read_text(encoding="utf-8")
+    assert "草稿模式·待独立红队审稿" in (out_draft / "report.html").read_text(encoding="utf-8")
+
+    # 2) compat + confirmed 严禁宣称通过完整底表/图表证据链核验
+    out_compat = tmp_path / "out_compat"
+    rc_compat = plotting.main(
+        [
+            "report",
+            "--mode",
+            "compat",
+            "--runs",
+            str(assets["meta"]),
+            "--summary-spec",
+            str(draft_spec_path),
+            "--output-dir",
+            str(out_compat),
+            "--json",
+        ]
+    )
+    assert rc_compat == 0
+    compat_md = (out_compat / "report.md").read_text(encoding="utf-8")
+    assert "已通过完整底表/图表证据链核验" not in compat_md
+    assert "兼容模式" in compat_md and "尚未完成" in compat_md
+
+    # 3) formal 模式各项拦截与放行
+    def _run_formal(
+        spec_d: dict[str, Any],
+        rt_d: dict[str, Any],
+        out_name: str,
+        *,
+        meta_p: Path | None = None,
+        extra_args: list[str] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        sp = tmp_path / f"{out_name}_s.json"
+        rp = tmp_path / f"{out_name}_r.json"
+        sp.write_text(json.dumps(spec_d, ensure_ascii=False, indent=2), encoding="utf-8")
+        rp.write_text(json.dumps(rt_d, ensure_ascii=False, indent=2), encoding="utf-8")
+        capsys.readouterr()
+        rc = plotting.main(
+            [
+                "report",
+                "--mode",
+                "formal",
+                "--redteam-review",
+                str(rp),
+                "--runs",
+                str(meta_p or assets["meta"]),
+                "--summary-spec",
+                str(sp),
+                "--output-dir",
+                str(tmp_path / out_name),
+                *(extra_args or []),
+                "--json",
+            ]
+        )
+        return rc, json.loads(capsys.readouterr().out)
+
+    valid_rt = {
+        "schema_version": "1.0",
+        "reviewer_isolated": True,
+        "status": "PASS",
+        "p0_open_count": 0,
+        "reviewed_runs": ["u_formal_1"],
+        "reviewed_table_hashes": manifest["table_hashes"],
+        "draft_summary_sha256": manifest["draft_summary_sha256"],
+        "checklist": {k: True for k in plotting.STANDARD_REDTEAM_CHECKLIST_KEYS},
+    }
+    valid_formal_spec = {
+        **base_spec,
+        "fact_bindings": [
+            {
+                "binding_id": "fb_os",
+                "finding_index": 0,
+                "finding_category": "confirmed",
+                "run_id": "u_formal_1",
+                "table": "tables/03_validation_results.csv",
+                "row_filter": {"endpoint": "OS", "model": "multivariate"},
+                "effect_col": "hr",
+                "fdr_col": "bh_fdr",
+                "ci_lower_col": "ci_lower",
+                "ci_upper_col": "ci_upper",
+                "claimed_significant": True,
+                "claimed_direction": "negative",
+            }
+        ],
+    }
+
+    # 基线正式签发通过（含 draft_summary_sha256 一致核验）
+    rc_ok, _ = _run_formal(valid_formal_spec, valid_rt, "out_v030_ok")
+    assert rc_ok == 0
+
+    # 3a) 10 个任意非规范键名凑数 -> REDTEAM_REVIEW_FAILED
+    rt_fake = {**valid_rt, "checklist": {f"fake_key_{i}": True for i in range(10)}}
+    rc_fk, pay_fk = _run_formal(valid_formal_spec, rt_fake, "out_v030_fk")
+    assert rc_fk == 20 and pay_fk["error_code"] == "REDTEAM_REVIEW_FAILED"
+
+    # 3b) 缺少 reviewed_table_hashes -> REDTEAM_REVIEW_FAILED
+    rt_no_hashes = {k: v for k, v in valid_rt.items() if k != "reviewed_table_hashes"}
+    rc_nh, pay_nh = _run_formal(valid_formal_spec, rt_no_hashes, "out_v030_nh")
+    assert rc_nh == 20 and pay_nh["error_code"] == "REDTEAM_REVIEW_FAILED"
+
+    # 3c) 审后修改 report_spec 摘要导致 draft_summary_sha256 不匹配 -> REDTEAM_HASH_MISMATCH
+    tampered_spec = {**valid_formal_spec, "verdict_summary": "审后暗改的夸大结论。"}
+    rc_ds, pay_ds = _run_formal(tampered_spec, valid_rt, "out_v030_ds")
+    assert rc_ds == 20 and pay_ds["error_code"] == "REDTEAM_HASH_MISMATCH"
+
+    # 3d) confirmed_findings 漏绑 1 条 -> CONFIRMED_FINDING_UNBOUND
+    spec_unbound = json.loads(json.dumps(valid_formal_spec))
+    spec_unbound["confirmed_findings"].append({"title": "未绑定项", "text": "搭便车。", "figure_id": "fig1"})
+    rt_unbound = {**valid_rt, "draft_summary_sha256": plotting._compute_spec_summary_sha256(spec_unbound)}
+    rc_ub, pay_ub = _run_formal(spec_unbound, rt_unbound, "out_v030_ub")
+    assert rc_ub == 20 and pay_ub["error_code"] == "CONFIRMED_FINDING_UNBOUND"
+
+    # 3e) 模型失效（converged=False / used_l2_fallback=True / penalizer_used>0）-> MODEL_VALIDITY_FAILED
+    for bad_ep in ("BAD_CONV", "BAD_L2", "BAD_PEN"):
+        spec_mv = json.loads(json.dumps(valid_formal_spec))
+        spec_mv["fact_bindings"][0]["row_filter"] = {"endpoint": bad_ep, "model": "multivariate"}
+        rc_mv, pay_mv = _run_formal(spec_mv, valid_rt, f"out_v030_{bad_ep}")
+        assert rc_mv == 20 and pay_mv["error_code"] == "MODEL_VALIDITY_FAILED", f"{bad_ep}: {pay_mv}"
+
+    # 3f) 合法无法检验报告（inconclusive + insufficient_evidence_no_testable_binding=True + fact_bindings=[]）放行
+    spec_inconc = {
+        "project_title": "证据不足合法放行",
+        "research_question": "检验无绑定证据不足正式签发",
+        "verdict": "inconclusive",
+        "verdict_summary": "缺乏合格独立队列，暂无法裁决。",
+        "insufficient_evidence_no_testable_binding": True,
+        "confirmed_findings": [],
+        "exploratory_clues": [],
+        "negative_results": [],
+        "limitations_and_confounders": ["可评估患者不足。"],
+        "wetlab_priorities": ["补充独立队列。"],
+        "figure_notes": {"fig1": "质控图。"},
+        "fact_bindings": [],
+    }
+    rt_inconc = {**valid_rt, "draft_summary_sha256": plotting._compute_spec_summary_sha256(spec_inconc)}
+    rc_inc, pay_inc = _run_formal(spec_inconc, rt_inconc, "out_v030_inconc")
+    assert rc_inc == 0 and pay_inc["delivery_mode"] == "formal"
+
+    # 3g) 相对 input_files[*].path 在 run_dir 不存在时，回退相对 allowed_asset_root 解析成功
+    shared_root = tmp_path / "shared_asset_root"
+    shared_root.mkdir()
+    rel_inp = shared_root / "shared_expr.csv"
+    rel_inp.write_text("gene,S1\nG1,5.0\n", encoding="utf-8")
+    meta_rel = json.loads(assets["meta"].read_text(encoding="utf-8"))
+    meta_rel["input_files"] = [
+        {"role": "matrix", "path": "shared_expr.csv", "sha256": plotting._sha256_file(rel_inp)}
+    ]
+    assets["meta"].write_text(json.dumps(meta_rel, ensure_ascii=False, indent=2), encoding="utf-8")
+    rc_rel, _ = _run_formal(
+        valid_formal_spec,
+        valid_rt,
+        "out_v030_rel_root",
+        extra_args=["--allowed-asset-root", str(run_dir), str(shared_root)],
+    )
+    assert rc_rel == 0
+
+
+def test_v030_security_review_fixes_parent_boundary_model_validity_and_clearance(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """覆盖安全审查 P0 #2 / P1 #7 / P1 #8：父目录单级收紧、模型失效全覆盖、图哈希重核、白名单草稿与综合 clearance。"""
+    import tempfile
+
+    # --- P0 #2: 严禁将 run_dir.parent 递归纳入 allowed_roots；仅放行非系统/临时根的单级非隐藏数据文件 ---
+    proj_dir = tmp_path / "proj_workspace"
+    run_parent_assets = _make_unit_formal_assets(
+        proj_dir,
+        table_rows=[
+            {
+                "endpoint": "OS",
+                "model": "multivariate",
+                "hr": 0.62,
+                "ci_lower": 0.41,
+                "ci_upper": 0.93,
+                "bh_fdr": 0.02,
+                "converged": True,
+                "cox_converged": True,
+                "hc3_valid": True,
+                "design_full_rank": True,
+                "separation_detected": False,
+                "used_l2_fallback": False,
+                "penalizer_used": 0.0,
+            }
+        ],
+    )
+
+    base_spec = {
+        "project_title": "安全边界与有效性加固验证",
+        "research_question": "验证单级父目录边界与模型有效性",
+        "verdict": "confirmed",
+        "verdict_summary": "OS 保护性关联。",
+        "confirmed_findings": [{"title": "OS", "text": "OS 保护效应。", "figure_id": "fig1"}],
+        "exploratory_clues": [],
+        "negative_results": [],
+        "limitations_and_confounders": ["测试局限。"],
+        "wetlab_priorities": ["复核。"],
+        "figure_notes": {"fig1": "森林图。"},
+        "fact_bindings": [
+            {
+                "binding_id": "fb_os",
+                "finding_index": 0,
+                "finding_category": "confirmed",
+                "run_id": "u_formal_1",
+                "table": "tables/03_validation_results.csv",
+                "row_filter": {"endpoint": "OS", "model": "multivariate"},
+                "effect_col": "hr",
+                "fdr_col": "bh_fdr",
+                "ci_lower_col": "ci_lower",
+                "ci_upper_col": "ci_upper",
+                "claimed_significant": True,
+                "claimed_direction": "negative",
+            }
+        ],
+    }
+
+    def _run_formal_with_input(
+        meta_p: Path, rt_p: Path, spec_d: dict[str, Any], out_dir: Path
+    ) -> tuple[int, dict[str, Any]]:
+        sp = tmp_path / f"{out_dir.name}_spec.json"
+        sp.write_text(json.dumps(spec_d, ensure_ascii=False, indent=2), encoding="utf-8")
+        capsys.readouterr()
+        rc = plotting.main(
+            [
+                "report",
+                "--mode",
+                "formal",
+                "--redteam-review",
+                str(rt_p),
+                "--runs",
+                str(meta_p),
+                "--summary-spec",
+                str(sp),
+                "--output-dir",
+                str(out_dir),
+                "--json",
+            ]
+        )
+        return rc, json.loads(capsys.readouterr().out)
+
+    # (a) 工作区单级同目录非隐藏 .csv -> 正常放行
+    sibling_csv = proj_dir / "direct_sibling_expr.csv"
+    sibling_csv.write_text("gene,S1\nG1,6.5\n", encoding="utf-8")
+    meta_sib = json.loads(run_parent_assets["meta"].read_text(encoding="utf-8"))
+    meta_sib["input_files"] = [
+        {"role": "matrix", "path": str(sibling_csv), "sha256": plotting._sha256_file(sibling_csv)}
+    ]
+    run_parent_assets["meta"].write_text(json.dumps(meta_sib, ensure_ascii=False, indent=2), encoding="utf-8")
+    rc_sib_ok, _ = _run_formal_with_input(
+        run_parent_assets["meta"], run_parent_assets["redteam"], base_spec, tmp_path / "out_sib_ok"
+    )
+    assert rc_sib_ok == 0
+
+    # (b) 兄弟子目录 ../other_proj/.env 与 ../other_proj/leak.csv -> 均拦截 ASSET_PATH_OUT_OF_BOUNDS
+    other_proj = proj_dir / "other_proj"
+    other_proj.mkdir()
+    for bad_name in (".env", "leak.csv"):
+        bad_file = other_proj / bad_name
+        bad_file.write_text("SECRET=1\n", encoding="utf-8")
+        meta_bad = json.loads(run_parent_assets["meta"].read_text(encoding="utf-8"))
+        meta_bad["input_files"] = [
+            {"role": "matrix", "path": str(bad_file), "sha256": plotting._sha256_file(bad_file)}
+        ]
+        run_parent_assets["meta"].write_text(json.dumps(meta_bad, ensure_ascii=False, indent=2), encoding="utf-8")
+        rc_b, pay_b = _run_formal_with_input(
+            run_parent_assets["meta"], run_parent_assets["redteam"], base_spec, tmp_path / f"out_other_{bad_name.strip('.')}"
+        )
+        assert rc_b == 20 and pay_b["error_code"] == "ASSET_PATH_OUT_OF_BOUNDS"
+
+    # (c) 直接挂在 run_dir.parent 下的隐藏文件 .env -> 拦截 ASSET_PATH_OUT_OF_BOUNDS
+    hidden_env = proj_dir / ".env"
+    hidden_env.write_text("API_KEY=SECRET\n", encoding="utf-8")
+    meta_hid = json.loads(run_parent_assets["meta"].read_text(encoding="utf-8"))
+    meta_hid["input_files"] = [
+        {"role": "matrix", "path": str(hidden_env), "sha256": plotting._sha256_file(hidden_env)}
+    ]
+    run_parent_assets["meta"].write_text(json.dumps(meta_hid, ensure_ascii=False, indent=2), encoding="utf-8")
+    rc_hid, pay_hid = _run_formal_with_input(
+        run_parent_assets["meta"], run_parent_assets["redteam"], base_spec, tmp_path / "out_hidden_env"
+    )
+    assert rc_hid == 20 and pay_hid["error_code"] == "ASSET_PATH_OUT_OF_BOUNDS"
+
+    # (d) 相对路径 ../direct_sibling_expr.csv 不对 run_dir.parent 回退 -> 拦截 ASSET_PATH_OUT_OF_BOUNDS
+    meta_rel_up = json.loads(run_parent_assets["meta"].read_text(encoding="utf-8"))
+    meta_rel_up["input_files"] = [
+        {"role": "matrix", "path": "../direct_sibling_expr.csv", "sha256": plotting._sha256_file(sibling_csv)}
+    ]
+    run_parent_assets["meta"].write_text(json.dumps(meta_rel_up, ensure_ascii=False, indent=2), encoding="utf-8")
+    rc_rel_up, pay_rel_up = _run_formal_with_input(
+        run_parent_assets["meta"], run_parent_assets["redteam"], base_spec, tmp_path / "out_rel_up"
+    )
+    assert rc_rel_up == 20 and pay_rel_up["error_code"] == "ASSET_PATH_OUT_OF_BOUNDS"
+
+    # (e) tempfile.gettempdir() 直接作为 run_dir.parent 时，同级文件必须拦截 ASSET_PATH_OUT_OF_BOUNDS
+    sys_tmp_root = Path(tempfile.gettempdir()).resolve()
+    assert plotting._is_safe_direct_parent_dir(sys_tmp_root) is False
+    fake_run_under_tmp = sys_tmp_root / "bds_unit_fake_run_boundary"
+    fake_sibling_in_tmp = sys_tmp_root / "bds_unit_sibling.csv"
+    with pytest.raises(plotting.PlottingError) as ei_tmp:
+        plotting._validate_formal_input_path_in_bounds(
+            str(fake_sibling_in_tmp),
+            fake_run_under_tmp,
+            [fake_run_under_tmp],
+            run_id="tmp_run",
+            role="matrix",
+            allow_direct_parent_data_file=True,
+        )
+    assert ei_tmp.value.exit_code == 20 and ei_tmp.value.error_code == "ASSET_PATH_OUT_OF_BOUNDS"
+
+    # --- P1 #7: 模型有效性全覆盖 + reviewed_figure_hashes 闭环重核 + draft 仅白名单汇总表 ---
+    for tag, bad_overrides in (
+        ("pen_inf", {"penalizer_used": float("inf")}),
+        ("pen_nan", {"penalizer_used": float("nan")}),
+        ("pen_str", {"penalizer_used": "not_a_number"}),
+        ("rank_false", {"design_full_rank": False}),
+        ("sep_true", {"separation_detected": True}),
+        ("conv_garbage", {"converged": "garbage_bool"}),
+    ):
+        row = {
+            "endpoint": "OS",
+            "model": "multivariate",
+            "hr": 0.62,
+            "ci_lower": 0.41,
+            "ci_upper": 0.93,
+            "bh_fdr": 0.02,
+            "converged": True,
+            "cox_converged": True,
+            "hc3_valid": True,
+            "design_full_rank": True,
+            "separation_detected": False,
+            "used_l2_fallback": False,
+            "penalizer_used": 0.0,
+            **bad_overrides,
+        }
+        a_mv = _make_unit_formal_assets(tmp_path / f"mv_{tag}", table_rows=[row])
+        rc_mv, pay_mv = _run_formal_with_input(
+            a_mv["meta"], a_mv["redteam"], base_spec, tmp_path / f"out_mv_{tag}"
+        )
+        assert rc_mv == 20 and pay_mv["error_code"] == "MODEL_VALIDITY_FAILED", f"{tag}: {pay_mv}"
+
+    # reviewed_figure_hashes 篡改拦截 -> REDTEAM_HASH_MISMATCH
+    a_fig_rt = _make_unit_formal_assets(tmp_path / "rt_fig_hash")
+    rt_bad_fig = json.loads(a_fig_rt["redteam"].read_text(encoding="utf-8"))
+    rt_bad_fig["reviewed_figure_hashes"] = {"u_formal_1:figures/fig1.png": "0" * 64}
+    rt_bad_fig_path = tmp_path / "rt_bad_fig.json"
+    rt_bad_fig_path.write_text(json.dumps(rt_bad_fig, ensure_ascii=False), encoding="utf-8")
+    rc_rf, pay_rf = _run_formal_with_input(
+        a_fig_rt["meta"], rt_bad_fig_path, base_spec, tmp_path / "out_bad_fig_hash"
+    )
+    assert rc_rf == 20 and pay_rf["error_code"] == "REDTEAM_HASH_MISMATCH"
+
+    # draft_review_manifest 仅从白名单汇总表抽取推荐绑定，且失效模型行不标 confirmed
+    a_draft_wl = _make_unit_formal_assets(
+        tmp_path / "draft_wl",
+        table_rows=[
+            {
+                "endpoint": "OS_INVALID",
+                "model": "multivariate",
+                "hr": 0.55,
+                "ci_lower": 0.35,
+                "ci_upper": 0.85,
+                "bh_fdr": 0.001,
+                "hc3_valid": False,
+            },
+            {
+                "endpoint": "OS_VALID",
+                "model": "multivariate",
+                "hr": 0.62,
+                "ci_lower": 0.41,
+                "ci_upper": 0.93,
+                "bh_fdr": 0.02,
+                "hc3_valid": True,
+            },
+        ],
+    )
+    non_wl_csv = a_draft_wl["meta"].parent / "tables" / "misc_custom_export.csv"
+    pd.DataFrame([{"endpoint": "MISC", "model": "multivariate", "beta": 2.0, "bh_fdr": 0.0001}]).to_csv(
+        non_wl_csv, index=False
+    )
+    m_wl = json.loads(a_draft_wl["meta"].read_text(encoding="utf-8"))
+    m_wl["tables"].append("tables/misc_custom_export.csv")
+    a_draft_wl["meta"].write_text(json.dumps(m_wl, ensure_ascii=False, indent=2), encoding="utf-8")
+    sp_wl = tmp_path / "spec_draft_wl.json"
+    sp_wl.write_text(json.dumps({k: v for k, v in base_spec.items() if k != "fact_bindings"}, ensure_ascii=False), encoding="utf-8")
+    out_dwl = tmp_path / "out_draft_wl"
+    assert plotting.main(
+        ["report", "--mode", "draft", "--runs", str(a_draft_wl["meta"]), "--summary-spec", str(sp_wl), "--output-dir", str(out_dwl), "--json"]
+    ) == 0
+    dwl_manifest = json.loads((out_dwl / "draft_review_manifest.json").read_text(encoding="utf-8"))
+    assert all("misc_custom_export.csv" not in b["table"] for b in dwl_manifest["fact_bindings"])
+    by_ep = {b["row_filter"]["endpoint"]: b for b in dwl_manifest["fact_bindings"]}
+    assert by_ep["OS_VALID"]["finding_category"] == "confirmed"
+    assert by_ep["OS_INVALID"]["finding_category"] != "confirmed"
+
+    # --- P1 #8: scrna 分选合规但 batch_completely_confounded=True -> exploratory_only；纯 Bulk 传全局 cd45_enriched 不被误阻断 ---
+    conf_meta = tmp_path / "scrna_batch_confounded.csv"
+    pd.DataFrame(
+        [
+            {"sample_id": "S1", "patient_id": "P1", "group": "control", "batch": "B1"},
+            {"sample_id": "S2", "patient_id": "P2", "group": "control", "batch": "B1"},
+            {"sample_id": "S3", "patient_id": "P3", "group": "case", "batch": "B2"},
+            {"sample_id": "S4", "patient_id": "P4", "group": "case", "batch": "B2"},
+        ]
+    ).to_csv(conf_meta, index=False)
+    out_qc_conf = tmp_path / "out_qc_scrna_batch_conf"
+    rc_qconf = cohort.main(
+        [
+            "qc",
+            "--purpose",
+            "scrna",
+            "--metadata",
+            str(conf_meta),
+            "--patient-col",
+            "patient_id",
+            "--group-col",
+            "group",
+            "--batch-col",
+            "batch",
+            "--cell-sorting",
+            "unsorted",
+            "--sorting-evidence",
+            "Whole-tissue unsorted Methods",
+            "--target-compartment",
+            "malignant_epithelial",
+            "--output-dir",
+            str(out_qc_conf),
+            "--json",
+        ]
+    )
+    assert rc_qconf == 0
+    qconf_sum = json.loads((out_qc_conf / "qc_agent_summary.json").read_text(encoding="utf-8"))
+    assert qconf_sum["execution_ok"] is True
+    assert qconf_sum["summary"]["batch_completely_confounded"] is True
+    assert qconf_sum["scientific_clearance"] == "exploratory_only"
+
+    mixed_csv = tmp_path / "mixed_bulk_and_scrna.csv"
+    pd.DataFrame(
+        [
+            {"cohort_id": "BULK_COHORT", "sample_id": "B1", "patient_id": "PB1", "data_type": "bulk_tpm", "treatment_status": "naive"},
+            {"cohort_id": "SCRNA_COHORT", "sample_id": "SC1", "patient_id": "PS1", "data_type": "scrna_counts", "treatment_status": "naive"},
+        ]
+    ).to_csv(mixed_csv, index=False)
+    out_mixed = tmp_path / "out_mixed_screen"
+    rc_mix = cohort.main(
+        [
+            "screen",
+            "--input",
+            str(mixed_csv),
+            "--cell-sorting",
+            "cd45_enriched",
+            "--sorting-evidence",
+            "FACS CD45+",
+            "--target-compartment",
+            "malignant_epithelial",
+            "--output-dir",
+            str(out_mixed),
+            "--offline",
+            "--json",
+        ]
+    )
+    assert rc_mix == 0
+    mix_sum = json.loads((out_mixed / "cohort_agent_summary.json").read_text(encoding="utf-8"))
+    mix_by_cid = {c["cohort_id"]: c for c in mix_sum["cohorts"]}
+    assert mix_by_cid["BULK_COHORT"]["scientific_clearance"] == "cleared"
+    assert mix_by_cid["SCRNA_COHORT"]["scientific_clearance"] == "blocked_incompatible_compartment"

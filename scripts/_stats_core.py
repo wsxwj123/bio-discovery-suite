@@ -46,6 +46,148 @@ def bh_fdr(pvals: Any) -> np.ndarray:
     return out
 
 
+def family_bh_fdr(
+    current_p: float,
+    family_size: int = 1,
+    family_pvalues: Any = None,
+    *,
+    includes_current: bool | None = None,
+) -> tuple[int, float]:
+    """按预定义候选检验族规模或同族 P 值列表（保留 NaN/None 失败项计入分母）计算当前检验 BH-FDR。
+
+    - 若提供 `family_pvalues`，总分母 M = max(family_size, len(all_items))，失败/空项保留在 M 中；
+    - 极小 P 值采用相对容差匹配（rel_tol=1e-9, abs_tol=0.0，且 0.0 仅精确匹配 0.0），杜绝 <1e-15 误判；
+    - 对有效有限 P 值升序排列，按标准 BH 排序公式 q_(i) = min(1, min_{j >= i} (M / j) * p_(j)) 精确计算；
+    - 返回 (M, q_current)。
+    """
+    m_base = max(1, int(family_size))
+    try:
+        p_curr = float(current_p)
+    except (TypeError, ValueError):
+        p_curr = float("nan")
+
+    if family_pvalues is None:
+        if not math.isfinite(p_curr):
+            return m_base, float("nan")
+        p_clamped = float(np.clip(p_curr, 0.0, 1.0))
+        return m_base, float(min(1.0, m_base * p_clamped))
+
+    raw_items = list(family_pvalues)
+    m_total = max(m_base, len(raw_items))
+    if not math.isfinite(p_curr):
+        if includes_current is False:
+            m_total = max(m_base, len(raw_items) + 1)
+        return m_total, float("nan")
+    p_clamped = float(np.clip(p_curr, 0.0, 1.0))
+
+    def _p_matches(a: float, b: float) -> bool:
+        if a == 0.0 or b == 0.0:
+            return a == b
+        return math.isclose(a, b, rel_tol=1e-9, abs_tol=0.0)
+
+    valid_ps: list[float] = []
+    for item in raw_items:
+        if item is None:
+            continue
+        try:
+            v = float(item)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(v):
+            valid_ps.append(float(np.clip(v, 0.0, 1.0)))
+
+    if includes_current is False:
+        valid_ps.append(p_clamped)
+        m_total = max(m_base, len(raw_items) + 1)
+    elif includes_current is True:
+        if not any(_p_matches(v, p_clamped) for v in valid_ps):
+            valid_ps.append(p_clamped)
+            m_total = max(m_total, len(valid_ps))
+    else:
+        # 自动探测：严格按相对容差判断，0.0 仅精确匹配 0.0；未命中则追加当前 P 值并扩大总分母
+        if not any(_p_matches(v, p_clamped) for v in valid_ps):
+            valid_ps.append(p_clamped)
+            m_total = max(m_base, len(raw_items) + 1)
+
+    p_sorted = np.sort(np.asarray(valid_ps, dtype=np.float64))
+    k = p_sorted.size
+    ranks = np.arange(1, k + 1, dtype=np.float64)
+    raw_q = (float(m_total) / ranks) * p_sorted
+    # 从后向前取累积最小值并截断到 [0, 1]
+    q_sorted = np.minimum(1.0, np.minimum.accumulate(raw_q[::-1])[::-1])
+
+    matches = [i for i, val in enumerate(p_sorted.tolist()) if _p_matches(float(val), p_clamped)]
+    idx = matches[-1] if matches else int(np.argmin(np.abs(p_sorted - p_clamped)))
+    return int(m_total), float(q_sorted[idx])
+
+
+def compute_design_collinearity(
+    X_predictors: Any,
+    *,
+    feature_idx: int = 0,
+) -> tuple[float, float]:
+    """基于标准化预测变量矩阵（不含截距）计算条件数（奇异值比）与主特征 VIF，严禁删变量。
+
+    - 非二维输入（0D/3D+）、空矩阵或越界索引返回 (inf, inf)；
+    - 单特征非退化预测矩阵（n > 1）返回 (1.0, 1.0)；
+    - 多特征欠定矩阵（n <= k）或相对奇异值退化（s_min <= 1e-12 * s_max）直接返回 inf，不误报有限值；
+    - 常量特征或完全共线时返回 inf。
+    """
+    X_arr = np.asarray(X_predictors, dtype=np.float64)
+    if X_arr.ndim == 1:
+        X_arr = X_arr[:, None]
+    if X_arr.ndim != 2:
+        return float("inf"), float("inf")
+    n, k = X_arr.shape
+    if n == 0 or k == 0 or feature_idx < 0 or feature_idx >= k:
+        return float("inf"), float("inf")
+    if not np.all(np.isfinite(X_arr)):
+        return float("inf"), float("inf")
+
+    means = np.mean(X_arr, axis=0)
+    stds = np.std(X_arr, axis=0)
+
+    if k == 1:
+        if n <= 1 or float(stds[0]) <= 1e-12:
+            return float("inf"), float("inf")
+        return 1.0, 1.0
+
+    # 欠定设计矩阵（n <= k，中心化后秩至多 min(n - 1, k) < k）必然存在完全共线，直接置 inf
+    if n <= k:
+        return float("inf"), float("inf")
+
+    safe_stds = np.where(stds > 1e-12, stds, 1.0)
+    Z = np.where(stds[None, :] > 1e-12, (X_arr - means[None, :]) / safe_stds[None, :], 0.0)
+    s_vals = np.linalg.svd(Z, compute_uv=False)
+    if (
+        s_vals.size == k
+        and float(s_vals[0]) > 0.0
+        and float(s_vals[-1]) > 1e-12 * float(s_vals[0])
+    ):
+        design_cond_number = float(s_vals[0] / s_vals[-1])
+    else:
+        design_cond_number = float("inf")
+
+    if float(stds[feature_idx]) <= 1e-12:
+        return design_cond_number, float("inf")
+
+    z_target = Z[:, feature_idx]
+    z_other = np.delete(Z, feature_idx, axis=1)
+    A = np.column_stack([np.ones(n, dtype=np.float64), z_other])
+    coef, _, _, _ = np.linalg.lstsq(A, z_target, rcond=None)
+    resid = z_target - A @ coef
+    tss = float(np.sum((z_target - float(np.mean(z_target))) ** 2))
+    if tss <= 1e-15:
+        return design_cond_number, float("inf")
+    rss = float(np.dot(resid, resid))
+    r2 = float(np.clip(1.0 - rss / tss, 0.0, 1.0))
+    if 1.0 - r2 <= 1e-12:
+        vif = float("inf")
+    else:
+        vif = float(1.0 / (1.0 - r2))
+    return design_cond_number, vif
+
+
 def roc_auc_and_curve(
     y_true: Any, y_score: Any
 ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
@@ -125,6 +267,8 @@ def fit_ols_with_hc3(
             "df_resid": 0,
             "max_leverage": nan,
             "cond_number": float("inf"),
+            "design_cond_number": float("inf"),
+            "vif": float("inf"),
             "beta": nan,
             "se": nan,
             "ci_lower": nan,
@@ -152,6 +296,17 @@ def fit_ols_with_hc3(
     design_full_rank = bool(design_rank == p and np.all(col_norms > 1e-15))
     df_resid = int(n - design_rank)
     cond_number = float(s[0] / s[-1]) if (s.size > 0 and s[-1] > 0.0) else float("inf")
+
+    # 复用当前设计矩阵计算标准化预测变量条件数与主特征 VIF（若第 0 列为全 1 截距列则排除截距）
+    has_leading_intercept = bool(
+        p >= 2 and feature_idx != 0 and np.allclose(X_c[:, 0], 1.0, atol=1e-12, rtol=0.0)
+    )
+    if has_leading_intercept:
+        design_cond_number, vif = compute_design_collinearity(
+            X_c[:, 1:], feature_idx=feature_idx - 1
+        )
+    else:
+        design_cond_number, vif = compute_design_collinearity(X_c, feature_idx=feature_idx)
 
     if design_rank > 0:
         U_r = U[:, :design_rank]
@@ -254,6 +409,8 @@ def fit_ols_with_hc3(
         "df_resid": int(df_resid),
         "max_leverage": max_leverage,
         "cond_number": cond_number,
+        "design_cond_number": design_cond_number,
+        "vif": vif,
         "beta": beta,
         "se": se,
         "ci_lower": ci_lower,
@@ -573,6 +730,9 @@ def fit_logistic_analytic(
     separation_detected = detect_separation_lp(X_std, y_arr)
     design_rank = int(np.linalg.matrix_rank(X_std))
     design_full_rank = bool(design_rank == (p + 1))
+    design_cond_number, vif = compute_design_collinearity(
+        X_raw, feature_idx=cols.index(score_col)
+    )
 
     def _make_objectives(lam: float):
         pen_diag = np.array([0.0] + [lam] * p, dtype=np.float64)
@@ -744,6 +904,10 @@ def fit_logistic_analytic(
         "converged": bool(converged),
         "grad_inf_norm": float(grad_inf_norm),
         "hessian_cond": float(hessian_cond),
+        "design_rank": int(design_rank),
+        "design_full_rank": bool(design_full_rank),
+        "design_cond_number": float(design_cond_number),
+        "vif": float(vif),
         "separation_detected": bool(separation_detected),
         "used_l2_fallback": bool(used_l2_fallback),
         "penalizer_used": float(penalizer_used),
